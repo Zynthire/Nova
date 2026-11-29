@@ -3767,6 +3767,38 @@ components = {
 		
 		return optionapi
 	end,
+	Label = function(optionsettings, children, api)
+		-- Read-only text (notes / warnings). Not added to api.Options on purpose: it has no value,
+		-- and the option loops (save, load, colour, search) only expect real settings.
+		local optionapi = {Type = 'Label'}
+		local label = Instance.new('TextLabel')
+		label.Name = 'Label'
+		label.Size = UDim2.new(1, 0, 0, 0)
+		label.AutomaticSize = Enum.AutomaticSize.Y
+		label.BackgroundTransparency = 1
+		label.Visible = optionsettings.Visible == nil or optionsettings.Visible
+		label.Text = tostring(optionsettings.Text or optionsettings.Name or '')
+		label.TextWrapped = true
+		label.TextXAlignment = Enum.TextXAlignment.Left
+		label.TextYAlignment = Enum.TextYAlignment.Top
+		label.TextColor3 = optionsettings.Color or color.Dark(uipallet.Text, 0.3)
+		label.TextSize = optionsettings.TextSize or 11
+		label.FontFace = uipallet.Font
+		label.Parent = children
+		local padding = Instance.new('UIPadding')
+		padding.PaddingLeft = UDim.new(0, 12)
+		padding.PaddingRight = UDim.new(0, 12)
+		padding.PaddingTop = UDim.new(0, 3)
+		padding.PaddingBottom = UDim.new(0, 6)
+		padding.Parent = label
+
+		function optionapi:SetText(text)
+			label.Text = tostring(text or '')
+		end
+
+		optionapi.Object = label
+		return optionapi
+	end,
 	Divider = function(children, text)
 		local divider = Instance.new('Frame')
 		divider.Name = 'Divider'
