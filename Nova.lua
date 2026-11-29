@@ -6091,13 +6091,13 @@ do
             -- Short history of where you were, so positions can be reported as the server saw them
             local function trackSelf(pos, clock)
                 local count = #trailTimes
-                if count > 0 and clock - trailTimes[count] > 0.25 then
+                if count > 0 and clock - trailTimes[count] > 0.4 then
                     table.clear(trailTimes)
                     table.clear(trailPos)
                 end
                 table.insert(trailTimes, clock)
                 table.insert(trailPos, pos)
-                while #trailTimes > 2 and clock - trailTimes[2] >= 0.3 do
+                while #trailTimes > 2 and clock - trailTimes[2] >= 0.6 do
                     table.remove(trailTimes, 1)
                     table.remove(trailPos, 1)
                 end
@@ -6121,18 +6121,33 @@ do
                 return trailPos[count]
             end
 
-            local function lagOffset(vel, lag)
+            -- How far back to look. The base lags are tuned for normal ping; on higher ping the
+            -- server's view of you (and of them) is older, so the extra one-way delay above ~60 ms
+            -- is added on top. Timing of the hits themselves is not touched.
+            local function extraLag()
+                local ping = math.clamp(LocalPlayer:GetNetworkPing(), 0, 0.5)
+                return math.clamp(ping - 0.06, 0, 0.25)
+            end
+
+            -- Where something moving at `vel` was `lag` seconds ago. Targets in the air are on a
+            -- curve, not a straight line: their fall (gravity) is included,
+            -- which is what made air hits land less often.
+            local function lagOffset(vel, lag, airborne)
                 local offset = vel * lag
+                if airborne then
+                    offset = offset + Vector3.new(0, 0.5 * Workspace.Gravity * lag * lag, 0)
+                end
                 if offset.Magnitude > LAG_CAP then
                     return offset.Unit * LAG_CAP
                 end
                 return offset
             end
 
-            local function serverDistance(seen, vel, clock, fallback)
-                local low = selfAt(clock - SELF_LAG_LOW, fallback)
-                local high = selfAt(clock - SELF_LAG_HIGH, fallback)
-                local ref = seen - lagOffset(vel, TARGET_LAG)
+            local function serverDistance(seen, vel, clock, fallback, airborne)
+                local extra = extraLag()
+                local low = selfAt(clock - SELF_LAG_LOW - extra, fallback)
+                local high = selfAt(clock - SELF_LAG_HIGH - extra, fallback)
+                local ref = seen - lagOffset(vel, TARGET_LAG + extra, airborne)
                 return math.max((seen - low).Magnitude, (seen - high).Magnitude, (ref - low).Magnitude, (ref - high).Magnitude)
             end
 
@@ -6466,7 +6481,8 @@ do
                 -- Report positions the way the server saw them a moment ago, always inside its reach
                 local clockNow = os.clock()
                 local rootNow = root.Position
-                local selfBase = selfAt(clockNow - SELF_LAG, rootNow)
+                local pingExtra = extraLag()
+                local selfBase = selfAt(clockNow - SELF_LAG - pingExtra, rootNow)
                 local serverReach = (type(Bedwars.ReachLimit) == "number" and Bedwars.ReachLimit > 0 and Bedwars.ReachLimit <= 16)
                     and Bedwars.ReachLimit or 14.4
                 local baseReach = (type(weapon.attackRange) == "number" and weapon.attackRange > 0) and weapon.attackRange or serverReach
@@ -6479,10 +6495,12 @@ do
                     local targetRoot = entry.Root
                     local targetSeen = targetRoot.Position
                     local targetVel = targetRoot.AssemblyLinearVelocity
-                    if serverDistance(targetSeen, targetVel, clockNow, rootNow) > rangeLimit then
+                    local targetHum = entry.Humanoid
+                    local airborne = targetHum and targetHum.FloorMaterial == Enum.Material.Air and math.abs(targetVel.Y) > 1
+                    if serverDistance(targetSeen, targetVel, clockNow, rootNow, airborne) > rangeLimit then
                         failure = "too far for the server"
                     else
-                        local targetAt = targetSeen - lagOffset(targetVel, CLAIM_LAG)
+                        local targetAt = targetSeen - lagOffset(targetVel, CLAIM_LAG + pingExtra * 0.5, airborne)
                         local claimGap = targetAt - selfBase
                         local aimDir = claimGap.Magnitude > 0.001 and claimGap.Unit or Vector3.new(0, -1, 0)
                         local selfReport = targetAt - aimDir * math.min(claimGap.Magnitude, baseReach - CLAIM_MARGIN)
@@ -23396,6 +23414,104 @@ do
     chestSteal:AddToggle({ Label = "Delay", Key = "UseDelay", Default = false, Tip = "Spread taking the items out over a little time instead of all at once." })
     chestSteal:AddSlider({ Label = "Delay Time", Key = "Delay", Min = 0.1, Max = 5, Step = 0.1, Default = 1, Suffix = " s",
         ShowIf = function(c) return c.UseDelay end })
+end
+
+-- ====================== MODULE: PHASE MINE ======================
+-- Like aero's PhaseMine: lets you mine or place blocks through other players and NPCs. The game's
+-- block aiming goes through its GameQueryUtil, which can be told to ignore parts; every part of
+-- every other character is marked as ignored while this is on (and un-marked when it's off).
+do
+    local function queryUtil()
+        local ok, util = pcall(function()
+            local out = service("ReplicatedStorage").rbxts_include.node_modules["@easy-games"]["game-core"].out
+            return require(out).GameQueryUtil
+        end)
+        return ok and util or nil
+    end
+
+    local phaseMine = Tabs.World:CreateModule({
+        Name = "Phase Mine",
+        Description = "Mine or build through players and NPCs.",
+        OnEnable = function(mod)
+            local util = queryUtil()
+            assert(util and type(util.setQueryIgnored) == "function", "GameQueryUtil not found (Bedwars update?)")
+            local tracked = {} -- [part] = true
+            local watched = {} -- [model] = connection
+
+            local function ignorePart(part)
+                if part:IsA("BasePart") and not tracked[part] then
+                    if pcall(util.setQueryIgnored, util, part, true) then
+                        tracked[part] = true
+                    end
+                end
+            end
+
+            local function watch(model)
+                if not model or model == LocalPlayer.Character or watched[model] then
+                    return
+                end
+                if not model:FindFirstChildOfClass("Humanoid") then
+                    return
+                end
+                for _, part in ipairs(model:GetDescendants()) do
+                    ignorePart(part)
+                end
+                watched[model] = model.DescendantAdded:Connect(ignorePart)
+            end
+
+            local function unwatch(model)
+                local conn = watched[model]
+                if conn then
+                    conn:Disconnect()
+                    watched[model] = nil
+                end
+            end
+
+            local function watchPlayer(plr)
+                if plr == LocalPlayer then
+                    return
+                end
+                if plr.Character then
+                    task.defer(watch, plr.Character)
+                end
+                mod.Maid:Give(plr.CharacterAdded:Connect(function(char)
+                    task.wait(0.2) -- give the character a moment to build its parts
+                    watch(char)
+                end))
+                mod.Maid:Give(plr.CharacterRemoving:Connect(unwatch))
+            end
+
+            for _, plr in ipairs(Players:GetPlayers()) do
+                watchPlayer(plr)
+            end
+            mod.Maid:Give(Players.PlayerAdded:Connect(watchPlayer))
+            -- NPCs: models with a humanoid straight in the workspace
+            for _, child in ipairs(Workspace:GetChildren()) do
+                if child:IsA("Model") then
+                    watch(child)
+                end
+            end
+            mod.Maid:Give(Workspace.ChildAdded:Connect(function(child)
+                if child:IsA("Model") then
+                    task.wait(0.2)
+                    watch(child)
+                end
+            end))
+            mod.Maid:Give(Workspace.ChildRemoved:Connect(unwatch))
+
+            mod.Maid:Give(function()
+                for model in pairs(watched) do
+                    unwatch(model)
+                end
+                for part in pairs(tracked) do
+                    if part.Parent then
+                        pcall(util.setQueryIgnored, util, part, false)
+                    end
+                end
+                table.clear(tracked)
+            end)
+        end,
+    })
 end
 
 -- ====================== MODULE: DOG ======================
