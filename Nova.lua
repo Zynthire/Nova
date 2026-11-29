@@ -15576,6 +15576,11 @@ do
                 cfg.ShotDelay, cfg.DangerRange, cfg.RunnerTime = 0.6, 12, 2
                 cfg.SkywarsDefaultsV5 = true
             end
+            if opts.chests and not cfg.SkywarsDefaultsV11 then
+                cfg.GapJump = true
+                cfg.MaxGap = math.min(tonumber(cfg.MaxGap) or 2, 2)
+                cfg.SkywarsDefaultsV11 = true
+            end
             if opts.chests and not cfg.SkywarsDefaultsV10 then
                 cfg.RushFightRange = 18
                 cfg.LootRange = 18
@@ -15626,6 +15631,11 @@ do
             local holdBack = false -- on its way back to the middle (keeps going until it's there)
             local launch = nil -- { pos, at }: where to start bridging to the middle from
             local LAUNCH = {} -- route key for walking to the launch spot
+            local bridgePlan = { busy = false, result = nil, at = -math.huge } -- background bridge planner
+            local blocksWanted = 0 -- blocks the cheapest way to the middle needs (refill target)
+            local trail, lastTrailAt = {}, 0 -- loop detector: where it's been, once a second
+            local relocate = nil -- { pos, untilAt }: forced "go somewhere else"
+            local RELOCATE = {} -- route key for that
             local lastFireballAt = -math.huge
             local shortcut = { untilAt = 0, offUntil = 0, startDist = nil, at = 0 } -- straight bridge to mid
             local needBlocks = false -- ran out of blocks on the way somewhere
@@ -15883,6 +15893,31 @@ do
                     end
                     local block = Nova.Blocks.AnyBlock()
                     if not block then
+                        -- no blocks, but the gap is only 1-2 blocks with floor on the other side at the
+                        -- same height and room to land: jump it (from the very edge)
+                        if label == "bridging" and hum.FloorMaterial ~= Enum.Material.Air then
+                            for span = 2, 3 do
+                                local land = floor + step * span
+                                local clear = exists(land * 3) and not exists((land + Vector3.new(0, 1, 0)) * 3)
+                                    and not exists((land + Vector3.new(0, 2, 0)) * 3)
+                                for k = 1, span - 1 do
+                                    local mid = floor + step * k
+                                    if exists(mid * 3) or exists((mid + Vector3.new(0, 1, 0)) * 3) or exists((mid + Vector3.new(0, 2, 0)) * 3) then
+                                        clear = false
+                                    end
+                                end
+                                if clear then
+                                    local along = (root.Position - floor * 3):Dot(step)
+                                    dropUntil = os.clock() + 1.3
+                                    plannedJumpAt = os.clock()
+                                    if along > 0.9 then
+                                        hum.Jump = true
+                                    end
+                                    hum:Move(step, false)
+                                    return true, string.format("jumping a %d-block gap", span - 1)
+                                end
+                            end
+                        end
                         return false, "no blocks in your hotbar to build with"
                     end
                     bridgingUntil = os.clock() + 0.6 -- keeps AutoFight from swapping back to the sword
@@ -15973,9 +16008,13 @@ do
                 -- there. The game's block list can show a block the server refused (lag): stepping
                 -- onto that walks you straight into the void. So check for a solid part under
                 -- the spot first, and wait if there isn't one yet.
-                local target = (exists(nextBody * 3) and (nextBody + Vector3.new(0, 1, 0)) or nextBody) * 3
+                -- (Only for the block in front at floor level, which may be one we just placed. A
+                -- ledge/map block to step UP onto is real - no waiting, just jump onto it. The old
+                -- check looked along the walk path and wrongly waited forever at ledges.)
+                local stepUpOnto = exists(nextBody * 3)
+                local target = (stepUpOnto and (nextBody + Vector3.new(0, 1, 0)) or nextBody) * 3
                 local goal = Vector3.new(target.X - root.Position.X, 0, target.Z - root.Position.Z)
-                if goal.Magnitude > 0.05 and not nav.safeDir(root.Position, goal.Unit, math.max(1, math.min(3, goal.Magnitude))) then
+                if not stepUpOnto and not nav.groundAt(target, 3) then
                     hum:Move(Vector3.zero, false)
                     return true, "waiting for the block to appear"
                 end
@@ -16180,6 +16219,9 @@ do
                     if ready then
                         hum.Jump = true
                         plannedJumpAt = os.clock()
+                        if step.action == "gap" then
+                            dropUntil = os.clock() + 1.3 -- a planned jump over a gap: air control stays out of it
+                        end
                     end
                 elseif step.action == "drop" then
                     plannedJumpAt = os.clock()
@@ -16193,6 +16235,7 @@ do
                         if onGround and not hum.Jump and not nav.groundAt(root.Position + dir * 0.8) then
                             hum.Jump = true
                             plannedJumpAt = os.clock()
+                            dropUntil = os.clock() + 1.3
                         end
                     elseif step.action ~= "drop" and not nav.safeDir(root.Position, dir, math.max(1, math.min(2, flat.Magnitude))) then
                         -- walking/jumping/dropping step that would put us over the void (cut
@@ -16744,6 +16787,132 @@ do
                 return best, bestCost
             end
 
+            -- ---------- Bridge planner: distance vs blocks ----------
+            -- How many blocks would a straight bridge from A to B really take? Only the stretches
+            -- with no ground under them at bridge height count (islands/bridges along the way are
+            -- walked across). `y` = feet height of the bridge.
+            local function gapBlocks(from, to, y)
+                local flat = Vector3.new(to.X - from.X, 0, to.Z - from.Z)
+                local len = flat.Magnitude
+                if len < 1 then
+                    return 0, 0
+                end
+                local dir = flat.Unit
+                local gaps = 0
+                for t = 1.5, len, 3 do
+                    local q = from + dir * t
+                    local g = items.groundColumn(q.X, q.Z, y + 4)
+                    if not g or (y - g.Y) > 4.5 then
+                        gaps = gaps + 1
+                    end
+                end
+                return gaps, len
+            end
+
+            -- Works out (in the background) the cheapest way to the middle you can AFFORD:
+            --   launch = a spot on this island you can walk to in a straight line (or right here)
+            --   target = the middle, or ground on the way (another island / bridge) that's closer
+            --   cost   = walk to launch + 2.5 x bridged studs + walked studs + what's left after
+            --            the target (x1.6, since that part may need more bridging later)
+            -- Only bridges needing no more blocks than you have (minus 2 spare) are allowed.
+            -- Result: { launch, target, blocks } or { need = fewest blocks any way would take }.
+            local function startBridgePlan(root, goal, have)
+                if bridgePlan.busy then
+                    return
+                end
+                bridgePlan.busy = true
+                local here = root.Position
+                task.spawn(function()
+                    local ok, result = pcall(function()
+                        local feet = here.Y - 3
+                        local casts = 0
+                        local function tick(n)
+                            casts = casts + n
+                            if casts >= 120 then
+                                casts = 0
+                                task.wait()
+                            end
+                        end
+                        local toGoal = Vector3.new(goal.X - here.X, 0, goal.Z - here.Z)
+                        local total = toGoal.Magnitude
+                        if total < 2 then
+                            return nil
+                        end
+                        local dirG, perp = toGoal.Unit, Vector3.new(-toGoal.Unit.Z, 0, toGoal.Unit.X)
+                        -- launch spots: here + straight-walkable ground on this island
+                        local launches = { { pos = here, walk = 0 } }
+                        for ring = 6, 36, 6 do
+                            for i = 0, 11 do
+                                local a = i * math.pi / 6
+                                local d = Vector3.new(math.cos(a), 0, math.sin(a))
+                                local g = items.groundColumn(here.X + d.X * ring, here.Z + d.Z * ring, here.Y + 4)
+                                tick(1)
+                                if g and math.abs(g.Y - feet) <= 6 and not nav.blocked(here, d, ring) then
+                                    local walkable = true
+                                    for t = 4, ring - 1, 4 do
+                                        local w = items.groundColumn(here.X + d.X * t, here.Z + d.Z * t, here.Y + 4)
+                                        tick(1)
+                                        if not w or math.abs(w.Y - feet) > 6 then
+                                            walkable = false
+                                            break
+                                        end
+                                    end
+                                    if walkable then
+                                        launches[#launches + 1] = { pos = g + Vector3.new(0, 3, 0), walk = ring }
+                                    end
+                                end
+                            end
+                        end
+                        -- keep the 10 most promising launch spots
+                        table.sort(launches, function(x, y)
+                            local gx = Vector3.new(goal.X - x.pos.X, 0, goal.Z - x.pos.Z).Magnitude
+                            local gy = Vector3.new(goal.X - y.pos.X, 0, goal.Z - y.pos.Z).Magnitude
+                            return x.walk + gx * 2 < y.walk + gy * 2
+                        end)
+                        -- targets: the middle + ground on the way that's clearly closer to it
+                        local targets = { { pos = goal, rest = 0 } }
+                        for d = 12, total - 6, 9 do
+                            for _, off in ipairs({ 0, -12, 12, -24, 24 }) do
+                                local q = here + dirG * d + perp * off
+                                local g = items.groundColumn(q.X, q.Z, here.Y + 12)
+                                tick(1)
+                                if g and math.abs(g.Y - feet) <= 12 then
+                                    local p = g + Vector3.new(0, 3, 0)
+                                    local rest = Vector3.new(goal.X - p.X, 0, goal.Z - p.Z).Magnitude
+                                    if rest < total - 15 then
+                                        targets[#targets + 1] = { pos = p, rest = rest }
+                                    end
+                                end
+                            end
+                        end
+                        local best, bestCost, fewest = nil, math.huge, math.huge
+                        for li = 1, math.min(#launches, 10) do
+                            local L = launches[li]
+                            local fromGoal = Vector3.new(goal.X - L.pos.X, 0, goal.Z - L.pos.Z).Magnitude
+                            for _, T in ipairs(targets) do
+                                local line = Vector3.new(T.pos.X - L.pos.X, 0, T.pos.Z - L.pos.Z)
+                                if line.Magnitude > 2 and (T.rest == 0 or T.rest < fromGoal - 10)
+                                    and not nav.blocked(L.pos, line.Unit, math.min(line.Magnitude, 30)) then
+                                    local gaps, len = gapBlocks(L.pos, T.pos, L.pos.Y - 3)
+                                    tick(math.ceil(len / 3))
+                                    fewest = math.min(fewest, gaps)
+                                    if gaps <= have - 2 then
+                                        local cost = L.walk + gaps * 3 * 2.5 + (len - gaps * 3) + T.rest * 1.6
+                                        if cost < bestCost then
+                                            best, bestCost = { launch = L.pos, target = T.pos, blocks = gaps }, cost
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                        return best or { need = fewest }
+                    end)
+                    bridgePlan.result = ok and result or nil
+                    bridgePlan.at = os.clock()
+                    bridgePlan.busy = false
+                end)
+            end
+
             -- ---------- Stand-still watchdog ----------
             -- If the bot hasn't moved 2 studs in Reset After seconds when it should be doing
             -- something (not fighting, not looting a chest, not simply waiting for an enemy to
@@ -16850,6 +17019,88 @@ do
                         end
                         pillarUntil = 0
                     end
+                    -- ---------- loop detector ----------
+                    -- Once a second it remembers where it is. Over the last 18 s: stuck in a small
+                    -- area (all within ~9 studs) or walking a lot but getting nowhere (60+ studs
+                    -- walked, < 10 from where it started) = repeating itself. Then: that area is
+                    -- marked bad, whatever it was going for is dropped, and it goes somewhere new.
+                    if cfg.LoopBreaker ~= false and nowW - lastTrailAt >= 1 then
+                        lastTrailAt = nowW
+                        trail[#trail + 1] = { pos = root.Position, at = nowW }
+                        while trail[1] and nowW - trail[1].at > 18 do
+                            table.remove(trail, 1)
+                        end
+                        local busyOk = nowW - lastSend < 2.5 or (chests and chests.busy) or userWantsControl()
+                            or text:find("- waiting", 1, true) or nowW - hurtAt < 2
+                        if #trail >= 15 and not busyOk and not relocate then
+                            local centre = Vector3.zero
+                            for _, t in ipairs(trail) do
+                                centre = centre + t.pos
+                            end
+                            centre = centre / #trail
+                            local spread, walked = 0, 0
+                            for i, t in ipairs(trail) do
+                                spread = math.max(spread, Vector3.new(t.pos.X - centre.X, 0, t.pos.Z - centre.Z).Magnitude)
+                                if i > 1 then
+                                    local prev = trail[i - 1].pos
+                                    walked = walked + Vector3.new(t.pos.X - prev.X, 0, t.pos.Z - prev.Z).Magnitude
+                                end
+                            end
+                            local net = Vector3.new(trail[#trail].pos.X - trail[1].pos.X, 0, trail[#trail].pos.Z - trail[1].pos.Z).Magnitude
+                            if spread < 9 or (walked > 60 and net < 10) then
+                                -- pick somewhere new: ground 25-45 studs away, toward the middle if known
+                                local base = center and Vector3.new(center.X - root.Position.X, 0, center.Z - root.Position.Z)
+                                base = (base and base.Magnitude > 1) and base.Unit or flatUnit(root.Position - centre, root.CFrame.LookVector)
+                                local pick
+                                for _, deg in ipairs({ 0, 35, -35, 70, -70, 110, -110, 150, -150, 180 }) do
+                                    local d = flatUnit(CFrame.Angles(0, math.rad(deg), 0) * base)
+                                    for _, r in ipairs({ 35, 25, 45 }) do
+                                        local q = root.Position + d * r
+                                        local g = items.groundColumn(q.X, q.Z, root.Position.Y + 15)
+                                        if g and math.abs(g.Y - (root.Position.Y - 3)) <= 20
+                                            and Vector3.new(g.X - centre.X, 0, g.Z - centre.Z).Magnitude > 18 then
+                                            pick = g + Vector3.new(0, 3, 0)
+                                            break
+                                        end
+                                    end
+                                    if pick then
+                                        break
+                                    end
+                                end
+                                badWaypoints[#badWaypoints + 1] = { pos = centre, untilAt = nowW + 60 }
+                                if locked then
+                                    ignoreChase[locked.Model] = nowW + 20
+                                    locked = nil
+                                end
+                                if chests and chestGoal then
+                                    chests.skip(chestGoal, 40)
+                                    chestGoal = nil
+                                end
+                                hunt.model, waypoint, launch = nil, nil, nil
+                                bridgePlan.result = nil
+                                clearRoute()
+                                trail = {}
+                                if pick then
+                                    relocate = { pos = pick, untilAt = nowW + 8 }
+                                end
+                                pcall(Nova.Notify, opts.label or "AutoFight",
+                                    string.format("Repeating itself (was: %s) - going somewhere else", text ~= "" and text or "?"), 3, "info", true)
+                            end
+                        end
+                    end
+                    if relocate then
+                        local toR = Vector3.new(relocate.pos.X - root.Position.X, 0, relocate.pos.Z - root.Position.Z)
+                        if nowW > relocate.untilAt or toR.Magnitude <= 4 or nowW - hurtAt < 1.5 then
+                            relocate = nil -- there, out of time, or being hit (fight first)
+                            clearRoute()
+                        elseif not userWantsControl() then
+                            local _, why = goTo(hum, root, relocate.pos, RELOCATE, true)
+                            local note = (type(why) == "string" and why ~= "") and (" - " .. why) or ""
+                            setStatus(cfg.StatusLine, string.format("was repeating itself - going somewhere else (%.0f)%s", toR.Magnitude, note))
+                            return
+                        end
+                    end
+
                     -- the push-out runs whatever the bot was doing (still never off an edge)
                     if nowW < still.forceUntil and still.forceDir and not userWantsControl() then
                         if not safeMove(hum, root, still.forceDir) then
@@ -17262,8 +17513,9 @@ do
                     -- 2) the nearest chest that isn't emptied, 3) nothing anywhere: walk-only for 15 s.
                     -- refill to a proper stock (Refill Blocks), not one block at a time - that made it
                     -- turn back, grab a block, turn to the middle, place it, turn back again...
-                    if needBlocks and hotbarBlocks() >= (tonumber(cfg.RefillBlocks) or 16) then
+                    if needBlocks and hotbarBlocks() >= math.max(tonumber(cfg.RefillBlocks) or 16, blocksWanted) then
                         needBlocks = false
+                        blocksWanted = 0
                     end
                     -- pearl first only while pearls toward the middle are actually working (a
                     -- failed try switches it off for 6 s instead of flipping every second)
@@ -17464,18 +17716,43 @@ do
                                 -- Turned off for 15 s if it stops making progress that way.
                                 -- Shortest way when there's no walking route to the middle: walk (straight) to
                                 -- the best spot to bridge from, then bridge straight from there.
+                                -- The plan counts the blocks each way would really need and only picks ways you
+                                -- can afford with what's in your hotbar; if none, it gets more blocks first.
                                 if cfg.SmartLaunch ~= false and cfg.RushBridge ~= false and not needBlocks and not waypoint
                                     and route.model == RUSH_GOAL and not route.planning and route.lastInfo ~= "full"
                                     and now >= shortcut.untilAt and now >= shortcut.offUntil
-                                    and hotbarBlocks() >= 8 and hum.FloorMaterial ~= Enum.Material.Air then
-                                    if not launch or now - launch.at > 4 then
-                                        launch = { pos = findLaunchPoint(root, center), at = now }
+                                    and hum.FloorMaterial ~= Enum.Material.Air then
+                                    if not launch and not bridgePlan.busy and (not bridgePlan.result or now - bridgePlan.at > 5) then
+                                        bridgePlan.result = nil
+                                        startBridgePlan(root, center, hotbarBlocks())
                                     end
+                                    local plan = bridgePlan.result
+                                    if plan and not launch then
+                                        if plan.launch then
+                                            launch = { pos = plan.launch, target = plan.target, blocks = plan.blocks, at = now }
+                                        else
+                                            -- no way to the middle with the blocks you have: get enough first
+                                            blocksWanted = (plan.need or 16) + 4
+                                            needBlocks = true
+                                            bridgePlan.result = nil
+                                            setStatus(cfg.StatusLine, string.format("not enough blocks for any way to mid (have %d, need ~%d) - getting more",
+                                                hotbarBlocks(), plan.need or 0))
+                                            return
+                                        end
+                                    end
+                                    if launch and now - launch.at > 12 then
+                                        launch = nil -- took too long to get there: plan again
+                                        bridgePlan.result = nil
+                                    end
+                                end
+                                if launch then
                                     local toLaunch = Vector3.new(launch.pos.X - root.Position.X, 0, launch.pos.Z - root.Position.Z)
                                     if toLaunch.Magnitude <= 3 then
-                                        -- there (or here was best): bridge straight to the middle
-                                        shortcut.untilAt, shortcut.startDist, shortcut.at = now + 4, flatToMid.Magnitude, now
+                                        -- at the start spot (or here was best): bridge straight to the target
+                                        shortcut.goal = launch.target
+                                        shortcut.untilAt, shortcut.startDist, shortcut.at = now + 4, math.huge, now
                                         launch = nil
+                                        bridgePlan.result = nil
                                     else
                                         local d = toLaunch.Unit
                                         if not (nav.blocked(root.Position, d, 2.5) or not safeMove(hum, root, d)) then
@@ -17483,8 +17760,8 @@ do
                                         else
                                             goTo(hum, root, launch.pos, LAUNCH, false)
                                         end
-                                        setStatus(cfg.StatusLine, string.format("rushing - to the best spot to bridge from (%.0f, then %.0f to mid)%s%s",
-                                            toLaunch.Magnitude, Vector3.new(center.X - launch.pos.X, 0, center.Z - launch.pos.Z).Magnitude, lootTag, pearlNote))
+                                        setStatus(cfg.StatusLine, string.format("rushing - to the best spot to bridge from (%.0f away, bridge ~%d blocks, have %d)%s%s",
+                                            toLaunch.Magnitude, launch.blocks or 0, hotbarBlocks(), lootTag, pearlNote))
                                         return
                                     end
                                 end
@@ -17504,22 +17781,32 @@ do
                                     shortcut.untilAt, shortcut.startDist, shortcut.at = now + 4, flatToMid.Magnitude, now
                                 end
                                 if now < shortcut.untilAt and not needBlocks then
-                                    local higherMid = cfg.BuildUp ~= false and center.Y - root.Position.Y > 3
-                                        and flatToMid.Magnitude <= (center.Y - root.Position.Y) + 12
-                                    local built, info = bridgeStep(hum, root, flatToMid, higherMid)
-                                    if built then
-                                        if flatToMid.Magnitude < (shortcut.startDist or math.huge) - 2 then
-                                            shortcut.startDist, shortcut.at = flatToMid.Magnitude, now
-                                            shortcut.untilAt = now + 4 -- making progress: keep going straight
-                                        elseif now - shortcut.at > 3 then
-                                            shortcut.untilAt, shortcut.offUntil = 0, now + 15
+                                    local sg = shortcut.goal or center
+                                    local flatToSg = Vector3.new(sg.X - root.Position.X, 0, sg.Z - root.Position.Z)
+                                    if shortcut.goal and flatToSg.Magnitude <= 3.5 then
+                                        -- reached the stop on the way: plan the next leg from here
+                                        shortcut.goal, shortcut.untilAt = nil, 0
+                                        bridgePlan.result = nil
+                                        clearRoute()
+                                    else
+                                        local higherMid = cfg.BuildUp ~= false and sg.Y - root.Position.Y > 3
+                                            and flatToSg.Magnitude <= (sg.Y - root.Position.Y) + 12
+                                        local built, info = bridgeStep(hum, root, flatToSg, higherMid)
+                                        if built then
+                                            if flatToSg.Magnitude < (shortcut.startDist or math.huge) - 2 then
+                                                shortcut.startDist, shortcut.at = flatToSg.Magnitude, now
+                                                shortcut.untilAt = now + 4 -- making progress: keep going straight
+                                            elseif now - shortcut.at > 3 then
+                                                shortcut.untilAt, shortcut.offUntil, shortcut.goal = 0, now + 15, nil
+                                            end
+                                            followingRoute = true
+                                            setStatus(cfg.StatusLine, string.format("rushing middle - bridging straight (%.0f%s)%s%s", flatToSg.Magnitude,
+                                                shortcut.goal and " to a stop on the way" or "", lootTag, pearlNote))
+                                            return
                                         end
-                                        followingRoute = true
-                                        setStatus(cfg.StatusLine, string.format("rushing middle - bridging straight (%.0f)%s%s", flatToMid.Magnitude, lootTag, pearlNote))
-                                        return
                                     end
                                     -- couldn't (wall, no blocks...): back to the normal way for a while
-                                    shortcut.untilAt, shortcut.offUntil = 0, now + 15
+                                    shortcut.untilAt, shortcut.offUntil, shortcut.goal = 0, now + 15, nil
                                     if type(info) == "string" and info:find("no blocks", 1, true) then
                                         needBlocks = true
                                     end
@@ -19111,6 +19398,8 @@ do
         ShowIf = function(c) return c.VoidSafety ~= false end,
         Tip = "If blocks didn't catch you and you're falling below the edge, throws a pearl back onto the last ground you stood on." })
     m:AddSection("Stuck Handling")
+    m:AddToggle({ Label = "Loop Breaker", Key = "LoopBreaker", Default = true,
+        Tip = "If it keeps doing the same thing in the same place for ~18 s (circling, back and forth), it marks that spot bad, drops what it was going for and goes somewhere else." })
     m:AddToggle({ Label = "Watchdog", Key = "Watchdog", Default = true,
         Tip = "If it stands still for Reset After seconds when it should be doing something, it resets itself (new route, skips that chest, steps out) and tells you where it was stuck." })
     m:AddSlider({ Label = "Reset After", Key = "ResetAfter", Min = 2, Max = 20, Default = 4, Step = 1, Suffix = " s",
@@ -19176,7 +19465,7 @@ do
         Tip = "Nothing to loot and nobody in chase range: goes after the nearest enemy wherever they are, instead of waiting." })
     autoSkywars:AddToggle({ Label = "Smart Bridge Start", Key = "SmartLaunch", Default = true,
         ShowIf = function(c) return c.RushMiddle ~= false end,
-        Tip = "No walking way to the middle: walks to the best spot on your island to bridge from (usually the edge nearest the middle), then bridges straight - the shortest way there." })
+        Tip = "No walking way to the middle: counts how many blocks each way would need, picks the shortest one you have enough blocks for (maybe via another island), walks to the best spot and bridges from there. Not enough for any: gets more first." })
     autoSkywars:AddToggle({ Label = "Bridge Shortcut", Key = "BridgeShortcut", Default = true,
         ShowIf = function(c) return c.RushMiddle ~= false end,
         Tip = "If the walking way to the middle is a long way round and you have enough blocks, bridge straight there instead." })
@@ -19246,7 +19535,7 @@ do
         Tip = "Chasing the same player this long without reaching them: shoot them even if Danger Range isn't clear." })
     autoSkywars:AddSlider({ Label = "Shot Delay", Key = "ShotDelay", Min = 0.2, Max = 5, Default = 0.6, Step = 0.1, Suffix = " s",
         ShowIf = function(c) return c.UseBow ~= false end, Tip = "Minimum time between shots." })
-    addFightOptions(autoSkywars, { kit = false, noGap = true, nearest = true, bridge = true, maxDrop = 80, chests = true })
+    addFightOptions(autoSkywars, { kit = false, noGap = false, nearest = true, bridge = true, maxDrop = 80, chests = true })
 
     -- ===================== Auto Play [BETA] =====================
     local autoPlay = Tabs.Automation:CreateModule({
