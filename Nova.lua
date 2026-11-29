@@ -23305,6 +23305,33 @@ do
                 local endedAt, lastTry, notified = nil, -math.huge, false
                 local lobbyStart = os.clock()
                 local deadSince = nil
+                local mateDeadSince = {} -- [player] = when we first saw them dead
+                -- Wait For Team: everyone else on your team is out too (spectating, or dead with
+                -- no respawn for a while), or has left
+                local function teamOut()
+                    local myTeam = LocalPlayer:GetAttribute("Team")
+                    if myTeam == nil then
+                        return true
+                    end
+                    for _, plr in ipairs(Players:GetPlayers()) do
+                        if plr ~= LocalPlayer and plr:GetAttribute("Team") == myTeam then
+                            local spectating = plr:GetAttribute("Spectator") == true
+                            local char = plr.Character
+                            local hum = char and char:FindFirstChildOfClass("Humanoid")
+                            local alive = hum and hum.Health > 0
+                            if alive then
+                                mateDeadSince[plr] = nil
+                            else
+                                mateDeadSince[plr] = mateDeadSince[plr] or os.clock()
+                            end
+                            local gone = spectating or (not alive and os.clock() - mateDeadSince[plr] > 8)
+                            if not gone then
+                                return false
+                            end
+                        end
+                    end
+                    return true
+                end
                 while running do
                     local s = state()
                     local current = s and s.Game and s.Game.queueType
@@ -23331,13 +23358,18 @@ do
                         end
                         local out = cfg.OnElimination and (LocalPlayer:GetAttribute("Spectator") == true
                             or (deadSince ~= nil and os.clock() - deadSince > 8))
+                        local waitingTeam = false
+                        if out and cfg.WaitForTeam and not over and not teamOut() then
+                            out = false
+                            waitingTeam = true
+                        end
                         if over or out then
                             endedAt = endedAt or os.clock()
                             wantQueue = os.clock() - endedAt >= delay
                         else
                             endedAt = nil
                             wantQueue = false
-                            status(nil)
+                            status(waitingTeam and "Waiting for your teammates to die" or nil)
                         end
                     end
 
@@ -23370,6 +23402,9 @@ do
         end,
     })
     autoQueue:AddToggle({ Label = "When Eliminated", Key = "OnElimination", Default = true, Tip = "Queue as soon as you're out of the match (final death), not only when the whole match ends." })
+    autoQueue:AddToggle({ Label = "Wait For Team", Key = "WaitForTeam", Default = false,
+        ShowIf = function(c) return c.OnElimination ~= false end,
+        Tip = "When you're eliminated, don't queue until all your teammates are out too." })
     autoQueue:AddSlider({ Label = "Delay", Key = "Delay", Min = 0, Max = 10, Step = 0.5, Default = 2, Suffix = " s", Tip = "Wait before queuing." })
     autoQueue:AddOption({ Label = "Queue Type", Key = "QueueMode", Options = MODE_LIST, Default = "Last Played", Dropdown = true,
         Tip = "Last Played queues the mode you were just in (or last played, in the lobby). Random picks any available mode." })
