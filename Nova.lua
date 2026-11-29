@@ -11,6 +11,36 @@ local function NovaMain()
 -- ====================== PRE-FLIGHT ======================
 local env = getgenv()
 
+-- Executor-safe require. Some executors run Nova at a Roblox-level thread identity and their
+-- require() doesn't drop it when loading the game's own ModuleScripts, so Roblox refuses with
+-- "Cannot require a non-RobloxScript module from a RobloxScript". When that happens, retry once
+-- at the normal game-script identity (2) and put the identity back afterwards. Executors that
+-- already handle this never reach the retry. Declared as a local up here so every require()
+-- in Nova uses it without touching each call.
+local rawRequire = require
+local require = rawRequire and function(module)
+    local ok, result = pcall(rawRequire, module)
+    if ok then
+        return result
+    end
+    if type(result) == "string" and string.find(result, "non%-RobloxScript") and setthreadidentity then
+        local previous = 8
+        if getthreadidentity then
+            pcall(function()
+                previous = getthreadidentity()
+            end)
+        end
+        pcall(setthreadidentity, 2)
+        local ok2, result2 = pcall(rawRequire, module)
+        pcall(setthreadidentity, previous)
+        if ok2 then
+            return result2
+        end
+        result = result2
+    end
+    error(result, 2)
+end
+
 -- Clean up any previous instance before building a new one
 if type(env.Nova) == "table" and type(env.Nova.Unload) == "function" then
     pcall(env.Nova.Unload, true)
@@ -977,7 +1007,7 @@ function Controls.Note(host, text, o)
         Text = text,
         Font = FONT.Regular,
         TextSize = 11,
-        TextColor3 = Theme.TextDim,
+        TextColor3 = (o and o.Warning) and Theme.Warn or Theme.TextDim, -- Warning = true: amber text
         TextWrapped = true,
         TextXAlignment = Enum.TextXAlignment.Left,
         TextYAlignment = Enum.TextYAlignment.Top,
@@ -6069,6 +6099,8 @@ do
                 accepted = nil, anchor = nil, pend = nil, shift = 0, lock = 0, prevOk = nil,
                 cdel = nil, cdHigh = nil, up = nil, lastOkT = nil, wasStale = false,
                 baseSpeed = 0.3, fury = 1, frame = 1 / 60, log = {},
+                missStreak = 0, pingAvg = nil, spikeUntil = 0,
+                guard = 0, -- extra safety margin (s), grows when close hits ghost, shrinks when they land
             }
             local upSamples = {}                                  -- measured upload latency samples
             local otherHit = setmetatable({}, { __mode = "k" })  -- when someone else last damaged a model
@@ -6177,6 +6209,11 @@ do
                 end
                 local age = clock - entry.t
                 entry.ok = true
+                strike.missStreak = 0
+                if (entry.dist or 0) <= 14 then
+                    -- clean close hit: ease back toward full speed
+                    strike.guard = math.max((strike.guard or 0) - 0.0003, 0)
+                end
                 strike.cdel = strike.cdel and (strike.cdel * 0.8 + age * 0.2) or age
                 strike.cdHigh = math.max(age, (strike.cdHigh or age) * 0.97)
                 local srvNow = Workspace:GetServerTimeNow()
@@ -6196,7 +6233,20 @@ do
                     end
                     if entry.srv then
                         local up = attr - entry.srv
-                        if up > 0 and up < 0.5 then
+                        -- One-off lag spikes are skipped so they can't drag the timing early.
+                        -- Three in a row means your ping really changed, so those count.
+                        local spike = false
+                        if #upSamples >= 5 then
+                            local s = table.clone(upSamples)
+                            table.sort(s)
+                            if up > s[math.floor(#s / 2) + 1] + 0.04 then
+                                strike.spikeRun = (strike.spikeRun or 0) + 1
+                                spike = strike.spikeRun < 3
+                            else
+                                strike.spikeRun = 0
+                            end
+                        end
+                        if up > 0 and up < 0.5 and not spike then
                             strike.up = strike.up and (strike.up * 0.8 + up * 0.2) or up
                             table.insert(upSamples, up)
                             if #upSamples > 30 then
@@ -6230,19 +6280,38 @@ do
                 local floor = gapFloor()
                 local srvNow = Workspace:GetServerTimeNow()
                 local due
-                if strike.accepted and srvNow - strike.accepted < 1 and #upSamples >= 5 then
+                -- During a ping spike the latency samples don't describe the network any more, so
+                -- pace on the safe grid until it settles instead of guessing arrival times.
+                local spiking = os.clock() < (strike.spikeUntil or 0)
+                if not spiking and strike.accepted and srvNow - strike.accepted < 1 and #upSamples >= 5 then
                     local sorted = table.clone(upSamples)
                     table.sort(sorted)
+                    -- Plan around a FAST upload (30th percentile), not the median: if the packet
+                    -- travels quicker than planned it arrives before the cooldown ends and ghosts.
+                    -- Arriving a hair late only costs a few ms; arriving early costs the whole hit.
+                    -- It also ignores lag-spike samples, which used to drag the median up and make
+                    -- every following send go out too early (the long ghost streaks).
                     local upMid = sorted[math.floor(#sorted / 2) + 1]
                     local stale = strike.pend ~= nil and not strike.pend.ok
                     local spread = sorted[math.floor(#sorted * 0.9) + 1] - sorted[math.floor(#sorted * 0.1) + 1]
-                    local base = (strike.lastSent or 0) + (stale and floor + math.clamp(spread, 0, SERVER_TICK) or floor)
-                    due = math.max(base, os.clock() + (strike.accepted + floor - upMid - srvNow + (strike.shift or 0)))
+                    local penalty = 0
+                    if strike.pend and strike.pend.missed then
+                        penalty = SERVER_TICK -- last one ghosted: give the next a full extra tick
+                    elseif stale then
+                        penalty = math.clamp(spread, 0, SERVER_TICK)
+                    end
+                    local guard = strike.guard or 0
+                    local base = (strike.lastSent or 0) + floor + penalty + guard
+                    -- Timing Offset: how many ms after the cooldown ends the hit should arrive.
+                    -- Lower = more 36s but more ghosts; higher = fewer ghosts but late hits add up.
+                    local target = strike.accepted + floor + (tonumber(cfg.TimingOffset) or 1) / 1000 + guard
+                    due = math.max(base, os.clock() + (target - upMid - srvNow + (strike.shift or 0)))
                     strike.wasStale = stale
                 else
                     strike.wasStale = false
                     local _, hi = tickRange()
-                    due = math.max(openAt or 0, strike.gridDue or 0, (strike.lastSent or 0) + hi * SERVER_TICK)
+                    due = math.max(openAt or 0, strike.gridDue or 0,
+                        (strike.lastSent or 0) + hi * SERVER_TICK + math.max((strike.guard or 0) - SERVER_TICK, 0))
                 end
                 local left = due - os.clock()
                 -- Less than a frame to go: wait it out so the send isn't a whole frame late
@@ -6266,16 +6335,21 @@ do
                         if hum and hum.Health > 0 and not body:FindFirstChildOfClass("ForceField") then
                             local lo = tickRange()
                             strike.lock = math.max((strike.lock or 0) - 1, 0)
+                            -- Small, even steps around the edge of the cooldown. The old version jumped
+                            -- ~8 ms later after one ghost and only came back if a hit was 8+ ms late,
+                            -- so it got stuck late and kept landing 35 instead of 36.
                             if entry.ok then
-                                local gapTicks = entry.srvGap and entry.srvGap / SERVER_TICK
-                                if not entry.stale and gapTicks and gapTicks > lo + 0.5 and gapTicks < lo * 1.5 then
-                                    strike.shift = math.max((strike.shift or 0) - 0.0005, -0.05)
+                                local late = entry.srvGap and (entry.srvGap - lo * SERVER_TICK)
+                                if not entry.stale and late and late > 0.0008 and late < lo * SERVER_TICK * 0.5 then
+                                    -- landed late: creep back toward the edge (faster the later it was)
+                                    strike.shift = math.max((strike.shift or 0) - math.min(late * 0.3, 0.0006), -0.003)
                                 end
                                 strike.prevOk = true
                             else
-                                if strike.prevOk and strike.lock <= 0 and not entry.stale and not ((otherHit[body] or 0) > entry.t - 0.3) then
-                                    strike.shift = math.min((strike.shift or 0) + 0.0005 * lo, SERVER_TICK)
-                                    strike.lock = 5
+                                if strike.lock <= 0 and not entry.stale and (entry.dist or 0) <= 14 and not ((otherHit[body] or 0) > entry.t - 0.3) then
+                                    -- ghosted: back off a little (one spike only counts once)
+                                    strike.shift = math.min((strike.shift or 0) + 0.0007, 0.004)
+                                    strike.lock = 3
                                 end
                                 strike.prevOk = false
                             end
@@ -6285,18 +6359,79 @@ do
             end
 
             -- Fallback when the game's damage event can't be hooked: watch the target's own damage timestamp
+            -- Also runs as a backup when the hook IS active: the hook only counts one damage type,
+            -- so some real hits never reached it and were treated as ghosts, which threw off the timing.
             local function pollLanded()
-                if damageHooked then
-                    return
-                end
                 for _, e in ipairs(strike.log) do
                     if not e.ok and not e.done and e.target and e.target.Parent then
                         local current = e.target:GetAttribute("LastDamageTakenTime")
-                        if current ~= nil and current ~= e.before then
+                        local someoneElse = damageHooked and (otherHit[e.target] or 0) > e.t - 0.05
+                        if current ~= nil and current ~= e.before and not someoneElse then
                             noteLanded(e.target)
                         end
                     end
                 end
+            end
+
+            -- Throw away everything learned about latency and go back to the safe grid pace.
+            -- A few safe hits rebuild the samples (~1.5 s), far cheaper than a ghost streak.
+            local function resync()
+                table.clear(upSamples)
+                strike.up = nil
+                strike.shift = 0
+                strike.accepted = nil
+                strike.anchor = nil
+                strike.gridDue = 0
+                strike.missStreak = 0
+                strike.lock = 0
+                strike.prevOk = nil
+            end
+
+            -- Spots a ghost as soon as its confirmation is overdue (before the next send instead
+            -- of ~0.5 s later in tune()). Two in a row = the timing model is off, so resync.
+            local function checkOverdue()
+                local p = strike.pend
+                if not p or p.ok or p.missed then
+                    return
+                end
+                local wait = math.clamp((strike.cdHigh or 0.2) * 1.25 + 0.03, 0.12, 0.6)
+                if os.clock() - p.t < wait then
+                    return
+                end
+                p.missed = true
+                local body = p.target
+                local hum = body and body.Parent and body:FindFirstChildOfClass("Humanoid")
+                if not hum or hum.Health <= 0 or body:FindFirstChildOfClass("ForceField") then
+                    return -- they died / respawned, not a real ghost
+                end
+                if (otherHit[body] or 0) > p.t - 0.3 then
+                    return
+                end
+                strike.ghosts = (strike.ghosts or 0) + 1
+                if (p.dist or 0) > 14 then
+                    -- Far ghost = the server didn't believe the reach, not a timing problem,
+                    -- so it's counted but never allowed to change the timing for close hits.
+                    strike.farGhosts = (strike.farGhosts or 0) + 1
+                    return
+                end
+                strike.missStreak = (strike.missStreak or 0) + 1
+                -- Close ghost: add a few ms of safety margin. On a good server this is gone again
+                -- within ~10 hits; on a laggy one it builds up until the ghosting stops, instead
+                -- of hammering the edge and losing a whole hit every time (the 25-hit runs).
+                strike.guard = math.min((strike.guard or 0) + 0.003, 0.025)
+                if strike.missStreak >= 3 then
+                    resync()
+                end
+            end
+
+            -- Watches for sudden ping changes; while one is happening the scheduler uses the safe pace
+            local function trackPing()
+                local ping = math.clamp(LocalPlayer:GetNetworkPing(), 0, 1)
+                local avg = strike.pingAvg or ping
+                if math.abs(ping - avg) > 0.06 then
+                    strike.spikeUntil = os.clock() + 0.6
+                end
+                strike.pingAvg = avg * 0.97 + ping * 0.03
             end
 
             pcall(function()
@@ -6467,6 +6602,8 @@ do
                 end
 
                 pollLanded()
+                checkOverdue()
+                trackPing()
 
                 local open = anchorOpen(strike.nextAt)
                 if not open or (os.clock() - strike.lastSent) < cfg.MinInterval or not spendToken() then
@@ -6488,7 +6625,7 @@ do
                 local baseReach = (type(weapon.attackRange) == "number" and weapon.attackRange > 0) and weapon.attackRange or serverReach
                 local rangeLimit = math.min(cfg.Range, baseReach + SERVER_SLACK - RANGE_MARGIN)
 
-                local sent, failure, leadModel = 0, nil, nil
+                local sent, failure, leadModel, leadDist = 0, nil, nil, nil
                 local sentAt = os.clock()
                 for index = 1, math.min(cfg.MaxTargets, #reachable) do
                     local entry = reachable[index].Entry
@@ -6497,8 +6634,10 @@ do
                     local targetVel = targetRoot.AssemblyLinearVelocity
                     local targetHum = entry.Humanoid
                     local airborne = targetHum and targetHum.FloorMaterial == Enum.Material.Air and math.abs(targetVel.Y) > 1
-                    if serverDistance(targetSeen, targetVel, clockNow, rootNow, airborne) > rangeLimit then
-                        failure = "too far for the server"
+                    local srvDist = serverDistance(targetSeen, targetVel, clockNow, rootNow, airborne)
+                    local reachNow = rangeLimit
+                    if srvDist > reachNow then
+                        failure = string.format("too far for the server (%.1f / %.1f)", srvDist, reachNow)
                     else
                         local targetAt = targetSeen - lagOffset(targetVel, CLAIM_LAG + pingExtra * 0.5, airborne)
                         local claimGap = targetAt - selfBase
@@ -6508,7 +6647,10 @@ do
                         local ok, err = Bedwars.SendHit(item, entry.Model, rootNow, targetAt, { Self = selfReport, Dir = aimDir })
                         if ok then
                             sent = sent + 1
-                            leadModel = leadModel or entry.Model
+                            if not leadModel then
+                                leadModel = entry.Model
+                                leadDist = srvDist
+                            end
                         else
                             failure = err
                         end
@@ -6527,7 +6669,7 @@ do
                 strike.nextAt = strike.gridDue
                 strike.lastSent = sentAt
                 local record = {
-                    t = sentAt, ok = false, target = leadModel, stale = strike.wasStale,
+                    t = sentAt, ok = false, target = leadModel, stale = strike.wasStale, dist = leadDist,
                     srv = Workspace:GetServerTimeNow(),
                     before = leadModel and leadModel:GetAttribute("LastDamageTakenTime"),
                 }
@@ -6552,7 +6694,10 @@ do
                 end
                 flashUntil = sentAt + 0.12
                 lastHitAt = sentAt
+                strike.sends = (strike.sends or 0) + 1
                 lastHitText = "hit " .. leadText .. ((sent > 1) and (" +" .. (sent - 1)) or "")
+                    .. string.format("  |  ghosts %d (far %d) / %d  |  +%d ms", strike.ghosts or 0, strike.farGhosts or 0, strike.sends,
+                        math.floor((strike.guard or 0) * 1000 + 0.5))
                 setStatus(cfg.StatusLine, lastHitText)
             end
 
@@ -6744,6 +6889,16 @@ do
         Key = "HighHitreg",
         Default = true,
         Tip = "Times every hit to land on the server's tick right after your last accepted hit. 36 hits / 10s with a stock sword.",
+    })
+    aura:AddLabel("Warning: High Hitreg times hits right at the edge of the sword cooldown, so on laggy servers or high / unstable ping some hits can ghost (swing but don't register). Hits past ~14 studs ghost more often. Turn it off for steadier, slightly slower hits.", {
+        Warning = true,
+    })
+    aura:AddSlider({
+        Label = "Timing Offset",
+        Key = "TimingOffset",
+        Min = -3, Max = 8, Default = 0.5, Step = 0.5, Suffix = " ms",
+        ShowIf = function(c) return c.HighHitreg end,
+        Tip = "Starting point only - the aura fine-tunes itself around this as you fight. Lower = more 36s but more ghosts.",
     })
     aura:AddLabel("Hits are lined up with the server's 60 Hz tick and timed from your measured latency. Randomize Interval is ignored while this is on.", {
         ShowIf = function(c) return c.HighHitreg end,
@@ -24445,7 +24600,8 @@ do
     end
 
     -- Recreates recorded controls (mod.Defs / UI.SettingsDefs) as Vape options on `target`
-    -- (a Vape module or settings pane). Sections and notes have no Vape equivalent and are skipped.
+    -- (a Vape module or settings pane). Sections and plain notes are skipped; notes marked
+    -- Warning = true become a Vape Label (needs the Label component in ui/vape.lua).
     local function buildOptions(target, defs, shown)
         local used = {}
         local function uniqueName(label)
@@ -24552,6 +24708,16 @@ do
                         if api.Value ~= tostring(cfg[o.Key]) then
                             api:SetValue(tostring(cfg[o.Key]))
                         end
+                    end
+                elseif kind == "Note" then
+                    local opts = def.B or {}
+                    if opts.Warning and type(target.CreateLabel) == "function" then
+                        local api = target:CreateLabel({
+                            Name = "Warning",
+                            Text = tostring(o),
+                            Color = Theme.Warn,
+                        })
+                        shown[#shown + 1] = { Api = api, ShowIf = opts.ShowIf, Cfg = def.Host and def.Host.Cfg }
                     end
                 elseif kind == "TextBox" then
                     local cfg = def.Host.Cfg
