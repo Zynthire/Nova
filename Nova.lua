@@ -15624,6 +15624,8 @@ do
             local lastPearlFailAt = -math.huge -- last time a pearl toward the middle found no safe landing
             local hunt = { model = nil, best = math.huge, at = 0 } -- who it's hunting + progress
             local holdBack = false -- on its way back to the middle (keeps going until it's there)
+            local launch = nil -- { pos, at }: where to start bridging to the middle from
+            local LAUNCH = {} -- route key for walking to the launch spot
             local lastFireballAt = -math.huge
             local shortcut = { untilAt = 0, offUntil = 0, startDist = nil, at = 0 } -- straight bridge to mid
             local needBlocks = false -- ran out of blocks on the way somewhere
@@ -16700,6 +16702,48 @@ do
                 return best
             end
 
+            -- ---------- Shortest way to the middle (no walking route) ----------
+            -- Picks where to start bridging from: spots on THIS island you can walk to in a straight
+            -- line (ground the whole way, no wall), scored as  walk there + 2.5 x bridge from there
+            -- (bridging is ~2.5x slower than walking). The way on toward the goal has to be open.
+            -- Usually that's the edge of your island nearest the middle; if bridging from where you
+            -- stand is cheapest, it returns your own position.
+            local function findLaunchPoint(root, goal)
+                local here = root.Position
+                local feet = here.Y - 3
+                local function bridgeLeft(p)
+                    return Vector3.new(goal.X - p.X, 0, goal.Z - p.Z).Magnitude
+                end
+                local best, bestCost = here, bridgeLeft(here) * 2.5
+                for ring = 6, 42, 6 do
+                    for i = 0, 11 do
+                        local a = i * math.pi / 6
+                        local dir = Vector3.new(math.cos(a), 0, math.sin(a))
+                        local ground = items.groundColumn(here.X + dir.X * ring, here.Z + dir.Z * ring, here.Y + 4)
+                        if ground and math.abs(ground.Y - feet) <= 6 then
+                            local p = ground + Vector3.new(0, 3, 0)
+                            local cost = ring + bridgeLeft(p) * 2.5
+                            if cost < bestCost - 4 and not nav.blocked(here, dir, ring) then
+                                -- walkable in a straight line: ground under every few studs
+                                local walkable = true
+                                for t = 4, ring - 1, 4 do
+                                    local g = items.groundColumn(here.X + dir.X * t, here.Z + dir.Z * t, here.Y + 4)
+                                    if not g or math.abs(g.Y - feet) > 6 then
+                                        walkable = false
+                                        break
+                                    end
+                                end
+                                local onward = Vector3.new(goal.X - p.X, 0, goal.Z - p.Z)
+                                if walkable and onward.Magnitude > 1 and not nav.blocked(p, onward.Unit, 9) then
+                                    best, bestCost = p, cost
+                                end
+                            end
+                        end
+                    end
+                end
+                return best, bestCost
+            end
+
             -- ---------- Stand-still watchdog ----------
             -- If the bot hasn't moved 2 studs in Reset After seconds when it should be doing
             -- something (not fighting, not looting a chest, not simply waiting for an enemy to
@@ -16749,8 +16793,11 @@ do
                     end
                     local text = lastStatusText
                     -- standing still is fine while fighting, looting, or with nothing to do
-                    local okIdle = nowW < fightUntil or (chests and chests.busy)
-                        or text:find("no one", 1, true) or text:find("no target", 1, true)
+                    -- standing still is only OK while actually landing hits, looting, waiting in the
+                    -- cage, or with truly nothing to do - not just because an enemy is nearby
+                    local okIdle = nowW - lastSend < 2.5 or (chests and chests.busy)
+                        or text:find("nothing to do", 1, true) or text:find("no target", 1, true)
+                        or (not chests and text:find("no one", 1, true))
                         or text:find("waiting for character", 1, true) or text:find("unavailable", 1, true)
                         or text:find("0/", 1, true) and text:find("- waiting", 1, true) -- pre-game cage
                         or userWantsControl()
@@ -16929,6 +16976,7 @@ do
                 local enemiesNear = 0 -- living enemies within 16 studs
                 local fleeVec = Vector3.zero -- away from everyone within 30 studs, closer ones count more
                 local huntEntry, huntDist = nil, math.huge -- nearest enemy anywhere (for when there's nothing else to do)
+                local anyEntry, anyDist = nil, math.huge -- nearest enemy at all, even ones given up on
                 local aliveEnemies = 0 -- living enemy players (for endgame mode)
                 for _, entry in ipairs(Util.GetTargets(cfg.Targets or "Players")) do
                     if entry.Root and entry.Humanoid and entry.Humanoid.Health > 0
@@ -16943,6 +16991,9 @@ do
                         end
                         if dist < huntDist and (ignoreChase[entry.Model] or 0) <= os.clock() then
                             huntEntry, huntDist = entry, dist
+                        end
+                        if dist < anyDist then
+                            anyEntry, anyDist = entry, dist
                         end
                         if entry.Player then
                             aliveEnemies = aliveEnemies + 1
@@ -17064,13 +17115,20 @@ do
                 -- ---------- Collect Loot (Skywars only) ----------
                 if attackTarget then
                     lastFought = { Humanoid = attackTarget.Humanoid, Position = attackTarget.Root.Position, At = os.clock() }
-                elseif lastFought and os.clock() - lastFought.At > 3 then
+                elseif lastFought and os.clock() - lastFought.At > 4 then
                     lastFought = nil
+                elseif lastFought and lastFought.Humanoid.Parent and lastFought.Humanoid.Health > 0 then
+                    -- keep following where they are (the loot drops where they die, not where we hit them)
+                    local r = lastFought.Humanoid.RootPart
+                    if r then
+                        lastFought.Position = r.Position
+                    end
                 end
                 if lastFought and (lastFought.Humanoid.Health <= 0 or not lastFought.Humanoid.Parent) then
                     local stateNow = Bedwars.Store and Bedwars.Store:getState()
                     local queue = tostring(stateNow and stateNow.Game and stateNow.Game.queueType or ""):lower()
-                    if cfg.CollectLoot ~= false and not critical and queue:find("skywars", 1, true) then
+                    -- (Auto Skywars: always; AutoFight: only in a Skywars queue)
+                    if cfg.CollectLoot ~= false and not critical and (chests ~= nil or queue:find("skywars", 1, true)) then
                         loot = { Position = lastFought.Position, Since = os.clock() }
                     end
                     lastFought = nil
@@ -17080,7 +17138,7 @@ do
                 end
                 if loot then
                     local flatToLoot = Vector3.new(loot.Position.X - root.Position.X, 0, loot.Position.Z - root.Position.Z)
-                    local tooLong = os.clock() - loot.Since > 8
+                    local tooLong = os.clock() - loot.Since > 12
                     if attackTarget or tooLong or (loot.Arrived and os.clock() - loot.Arrived >= (tonumber(cfg.LootTime) or 1)) then
                         loot = nil -- someone to fight, picked up, or gave up
                     elseif not userWantsControl() then
@@ -17091,17 +17149,10 @@ do
                             hum:Move(Vector3.zero, false)
                             setStatus(cfg.StatusLine, "picking up loot")
                         else
-                            local pseudo = { Root = { Position = loot.Position }, Model = loot }
-                            local now = os.clock()
-                            if route.model ~= loot and not route.planning and hum.FloorMaterial ~= Enum.Material.Air then
-                                planRoute(root, pseudo)
-                            end
-                            local moved = route.model == loot and followRoute(hum, root)
-                            if not moved then
-                                local dir = nav.steer(root, flatToLoot, cfg.LedgeJump ~= false)
-                                safeMove(hum, root, dir)
-                            end
-                            setStatus(cfg.StatusLine, "going to the loot")
+                            -- same smart walking as everything else (routes, step-ups, unsticking)
+                            local _, why = goTo(hum, root, loot.Position, loot, false)
+                            local note = (type(why) == "string" and why ~= "") and (" - " .. why) or ""
+                            setStatus(cfg.StatusLine, string.format("going to the loot (%.0f)%s", flatToLoot.Magnitude, note))
                         end
                         return
                     end
@@ -17411,9 +17462,44 @@ do
                                 -- Bridge shortcut: the walking route is much longer than going straight, and
                                 -- there are enough blocks to bridge it -> bridge straight to the middle.
                                 -- Turned off for 15 s if it stops making progress that way.
+                                -- Shortest way when there's no walking route to the middle: walk (straight) to
+                                -- the best spot to bridge from, then bridge straight from there.
+                                if cfg.SmartLaunch ~= false and cfg.RushBridge ~= false and not needBlocks and not waypoint
+                                    and route.model == RUSH_GOAL and not route.planning and route.lastInfo ~= "full"
+                                    and now >= shortcut.untilAt and now >= shortcut.offUntil
+                                    and hotbarBlocks() >= 8 and hum.FloorMaterial ~= Enum.Material.Air then
+                                    if not launch or now - launch.at > 4 then
+                                        launch = { pos = findLaunchPoint(root, center), at = now }
+                                    end
+                                    local toLaunch = Vector3.new(launch.pos.X - root.Position.X, 0, launch.pos.Z - root.Position.Z)
+                                    if toLaunch.Magnitude <= 3 then
+                                        -- there (or here was best): bridge straight to the middle
+                                        shortcut.untilAt, shortcut.startDist, shortcut.at = now + 4, flatToMid.Magnitude, now
+                                        launch = nil
+                                    else
+                                        local d = toLaunch.Unit
+                                        if not (nav.blocked(root.Position, d, 2.5) or not safeMove(hum, root, d)) then
+                                            followingRoute = true
+                                        else
+                                            goTo(hum, root, launch.pos, LAUNCH, false)
+                                        end
+                                        setStatus(cfg.StatusLine, string.format("rushing - to the best spot to bridge from (%.0f, then %.0f to mid)%s%s",
+                                            toLaunch.Magnitude, Vector3.new(center.X - launch.pos.X, 0, center.Z - launch.pos.Z).Magnitude, lootTag, pearlNote))
+                                        return
+                                    end
+                                end
+                                -- (also when the route only gets part of the way and its end isn't much closer:
+                                -- following it was a slow wander along the island before bridging)
+                                local partialNoGain = false
+                                if route.model == RUSH_GOAL and not route.planning and route.lastInfo ~= "full" then
+                                    local last = route.steps and route.steps[#route.steps]
+                                    local endPos = last and cellWorld(last.cell)
+                                    partialNoGain = not endPos
+                                        or Vector3.new(center.X - endPos.X, 0, center.Z - endPos.Z).Magnitude > flatToMid.Magnitude - 10
+                                end
                                 if cfg.BridgeShortcut ~= false and cfg.RushBridge ~= false and now >= shortcut.offUntil
-                                    and now >= shortcut.untilAt and route.model == RUSH_GOAL and route.steps
-                                    and #route.steps * 3 > flatToMid.Magnitude * 1.4 + 12
+                                    and now >= shortcut.untilAt and route.model == RUSH_GOAL
+                                    and ((route.steps and #route.steps * 3 > flatToMid.Magnitude * 1.4 + 12) or partialNoGain)
                                     and hotbarBlocks() >= flatToMid.Magnitude / 3 + 4 then
                                     shortcut.untilAt, shortcut.startDist, shortcut.at = now + 4, flatToMid.Magnitude, now
                                 end
@@ -17546,6 +17632,37 @@ do
                 end
                 if not focus then
                     locked = nil
+                    -- Auto Skywars never just stands there: middle -> any chest left -> anyone at all
+                    if chests and not userWantsControl() and not critical then
+                        local goal, key, label, canBuild
+                        if center then
+                            local fm = Vector3.new(center.X - root.Position.X, 0, center.Z - root.Position.Z).Magnitude
+                            if fm > (tonumber(cfg.RushStop) or 35) then
+                                goal, key, label, canBuild = center, RUSH_GOAL, string.format("heading to the middle (%.0f)", fm), cfg.RushBridge ~= false
+                            end
+                        end
+                        if not goal then
+                            local chest, chestDist = chests.nearest(root, 400, 80)
+                            if chest then
+                                goal, key, label, canBuild = chest.Position, chest, string.format("going to a chest (%.0f)", chestDist), cfg.BuildToReach ~= false
+                            end
+                        end
+                        if not goal and anyEntry then
+                            goal, key, label, canBuild = anyEntry.Root.Position, anyEntry.Model,
+                                string.format("looking for %s (%.0f)", anyEntry.Name, anyDist), cfg.Bridge ~= false and anyDist <= chaseBridgeLimit
+                        end
+                        if goal then
+                            box.Adornee = nil
+                            releaseRotation(hum)
+                            local _, why = goTo(hum, root, goal, key, canBuild)
+                            local note = (type(why) == "string" and why ~= "") and (" - " .. why) or ""
+                            setStatus(cfg.StatusLine, label .. note)
+                            return
+                        end
+                        idle("nothing to do - waiting")
+                        pcall(function() hum:Move(Vector3.zero, false) end)
+                        return
+                    end
                     idle(cfg.Chase ~= false and "no one in chase range" or "no target")
                     pcall(function() hum:Move(Vector3.zero, false) end)
                     return
@@ -17826,6 +17943,36 @@ do
                             end
                             return
                         end
+                    elseif not attackTarget and dist <= stick and math.abs(focus.Root.Position.Y - root.Position.Y) > 4 then
+                        -- right above or below us but out of reach (pillar, other floor): standing
+                        -- there did nothing. Above: build up to them. Below: drop down if there's a
+                        -- safe landing. Otherwise give them up for a bit and find someone else.
+                        local rise = focus.Root.Position.Y - root.Position.Y
+                        local acted, note = false, nil
+                        if rise > 4 and cfg.BuildUp ~= false and healthPct >= (tonumber(cfg.BuildUpHealth) or 35) then
+                            acted, note = pillarUp(hum, root)
+                        elseif rise < -4 then
+                            local dropDir = findDrop(root, flatTo.Magnitude > 0.3 and flatTo or root.CFrame.LookVector)
+                            if dropDir then
+                                hum:Move(dropDir, false)
+                                plannedJumpAt = os.clock()
+                                dropUntil = os.clock() + 3
+                                acted, note = true, "dropping down to them"
+                            end
+                        end
+                        if acted then
+                            unreachSince[focus.Model] = nil
+                        else
+                            unreachSince[focus.Model] = unreachSince[focus.Model] or os.clock()
+                            if os.clock() - unreachSince[focus.Model] > 3 then
+                                ignoreChase[focus.Model] = os.clock() + 15
+                                unreachSince[focus.Model] = nil
+                                locked = nil
+                            end
+                            hum:Move(Vector3.zero, false)
+                        end
+                        setStatus(cfg.StatusLine, string.format("%s %s (%s)", rise > 0 and "above us:" or "below us:", focus.Name, tostring(note or "can't reach")))
+                        return
                     elseif cfg.Strafe and dist > 0.1 then
                         -- circle the target; switch sides at edges/walls or every few seconds
                         local side = Vector3.new(-flatTo.Z, 0, flatTo.X).Unit * strafeSign
@@ -17985,6 +18132,8 @@ do
                 end
                 local ok = Bedwars.SendHit(item, best.Model, root.Position, best.Root.Position)
                 if ok then
+                    -- remember who we're fighting and where, so their loot gets picked up if they die
+                    lastFought = { Humanoid = best.Humanoid, Position = best.Root.Position, At = os.clock() }
                     lastSend = now
                     pcall(function()
                         Bedwars.SwordController.lastAttack = Workspace:GetServerTimeNow()
@@ -19025,6 +19174,9 @@ do
         Tip = "In the endgame it bridges/builds to chase anyone this close (instead of Chase Bridge Range)." })
     autoSkywars:AddToggle({ Label = "Hunt Anywhere", Key = "HuntAnywhere", Default = true,
         Tip = "Nothing to loot and nobody in chase range: goes after the nearest enemy wherever they are, instead of waiting." })
+    autoSkywars:AddToggle({ Label = "Smart Bridge Start", Key = "SmartLaunch", Default = true,
+        ShowIf = function(c) return c.RushMiddle ~= false end,
+        Tip = "No walking way to the middle: walks to the best spot on your island to bridge from (usually the edge nearest the middle), then bridges straight - the shortest way there." })
     autoSkywars:AddToggle({ Label = "Bridge Shortcut", Key = "BridgeShortcut", Default = true,
         ShowIf = function(c) return c.RushMiddle ~= false end,
         Tip = "If the walking way to the middle is a long way round and you have enough blocks, bridge straight there instead." })
@@ -23130,13 +23282,29 @@ do
                 return true, shownName
             end
 
-            -- Keeps trying about once a second until you're actually in a queue, and again any
-            -- time you drop out of it (cancelled, queue broke up, a join that didn't go through).
-            -- It only asks when the game says you're NOT queued, so it never re-joins a queue
-            -- you're already in.
+            -- Match end can also be announced by the server with an event: listen for any remote
+            -- event that looks like one, in case matchState doesn't update (some modes)
+            local endSignal = false
+            for _, inst in ipairs(ReplicatedStorage:GetDescendants()) do
+                if inst:IsA("RemoteEvent") then
+                    local lower = inst.Name:lower()
+                    if lower:find("matchend") or lower:find("gameend") or lower:find("gameover") then
+                        mod.Maid:Give(inst.OnClientEvent:Connect(function()
+                            endSignal = true
+                        end))
+                    end
+                end
+            end
+
+            -- Keeps trying until you're actually in a queue, and again any time you drop out of
+            -- it. After each join request it waits a few seconds for the game to show you as
+            -- queued before asking again: asking again too soon (before the queue state had
+            -- caught up) could cancel the queue it had just joined, which is why it sometimes
+            -- ended up not queued at all.
             mod.Maid:Give(task.spawn(function()
                 local endedAt, lastTry, notified = nil, -math.huge, false
                 local lobbyStart = os.clock()
+                local deadSince = nil
                 while running do
                     local s = state()
                     local current = s and s.Game and s.Game.queueType
@@ -23153,8 +23321,16 @@ do
                     if inLobby then
                         wantQueue = os.clock() - lobbyStart >= delay
                     else
-                        local over = s and s.Game and s.Game.matchState == 2
-                        local out = cfg.OnElimination and LocalPlayer:GetAttribute("Spectator") == true
+                        local over = (s and s.Game and s.Game.matchState == 2) or endSignal
+                        -- out of the match: marked as spectator, or dead with no respawn for a while
+                        local _, hum = Util.GetCharacter(LocalPlayer)
+                        if not hum or hum.Health <= 0 then
+                            deadSince = deadSince or os.clock()
+                        else
+                            deadSince = nil
+                        end
+                        local out = cfg.OnElimination and (LocalPlayer:GetAttribute("Spectator") == true
+                            or (deadSince ~= nil and os.clock() - deadSince > 8))
                         if over or out then
                             endedAt = endedAt or os.clock()
                             wantQueue = os.clock() - endedAt >= delay
@@ -23170,11 +23346,15 @@ do
                             status("In queue")
                             notified = true
                         else
-                            -- can't see the queue state at all: try less often
-                            local every = queueState == nil and 5 or 1
+                            -- give each join time to show up before asking again (much longer when
+                            -- the queue state can't be seen at all)
+                            local every = queueState == nil and 20 or 6
                             if os.clock() - lastTry >= every then
                                 lastTry = os.clock()
                                 local ok, name = tryJoin(current)
+                                if not ok then
+                                    lastTry = os.clock() - every + 1 -- nothing was sent: try again in a second
+                                end
                                 if ok and not notified then
                                     notified = true
                                     Nova.Notify("Auto Queue", "Queued for " .. tostring(name) .. ".", 3, "success", true)
