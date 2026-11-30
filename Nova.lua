@@ -569,20 +569,20 @@ end
 -- window border glow, module cards - so the whole thing reads as one deliberate gradient
 -- language instead of a single flat colour repeated everywhere.
 local Theme = {
-    Background  = Color3.fromRGB(9, 9, 12),
-    Panel       = Color3.fromRGB(15, 15, 20),
-    Card        = Color3.fromRGB(22, 22, 29),
-    CardHi      = Color3.fromRGB(29, 29, 38),
+    Background  = Color3.fromRGB(16, 16, 17),
+    Panel       = Color3.fromRGB(21, 21, 22),
+    Card        = Color3.fromRGB(27, 27, 29),
+    CardHi      = Color3.fromRGB(34, 34, 36),
     Accent      = Color3.fromRGB(139, 108, 255),
     AccentAlt   = Color3.fromRGB(139, 108, 255),
     AccentDark  = Color3.fromRGB(104, 62, 205),
     AccentLight = Color3.fromRGB(198, 164, 255),
-    Text        = Color3.fromRGB(236, 236, 244),
-    TextDim     = Color3.fromRGB(150, 150, 168),
-    TextFaint   = Color3.fromRGB(98, 98, 116),
-    Stroke      = Color3.fromRGB(38, 38, 49),
-    StrokeHover = Color3.fromRGB(70, 70, 90),
-    Track       = Color3.fromRGB(48, 48, 62),
+    Text        = Color3.fromRGB(235, 235, 237),
+    TextDim     = Color3.fromRGB(160, 160, 164),
+    TextFaint   = Color3.fromRGB(106, 106, 110),
+    Stroke      = Color3.fromRGB(38, 38, 41),
+    StrokeHover = Color3.fromRGB(64, 64, 68),
+    Track       = Color3.fromRGB(48, 48, 52),
     Good        = Color3.fromRGB(110, 224, 150),
     Bad         = Color3.fromRGB(255, 96, 118),
     Warn        = Color3.fromRGB(255, 198, 96),
@@ -994,6 +994,15 @@ function Controls.Section(host, title)
         TextSize = 10,
         TextColor3 = Theme.TextFaint,
         TextXAlignment = Enum.TextXAlignment.Left,
+        Parent = frame,
+    })
+    -- hairline after the title so each group reads as its own block
+    local width = measure(text, 10, FONT.Bold, 1000).X
+    New("Frame", {
+        Position = UDim2.fromOffset(width + 10, 16),
+        Size = UDim2.new(1, -(width + 10), 0, 1),
+        BackgroundColor3 = Theme.Stroke,
+        BorderSizePixel = 0,
         Parent = frame,
     })
 end
@@ -1517,13 +1526,13 @@ UI.Main = New("Frame", {
     BorderSizePixel = 0,
     Visible = false,
     Parent = UI.Holder,
-}, { Round(12), mainStroke })
+}, { Round(14), mainStroke })
 
 UI.Scale = New("UIScale", { Scale = 1, Parent = UI.Main })
 
 onTheme(function()
     mainStroke.Color = Theme.Stroke
-    mainStroke.Transparency = 0.25
+    mainStroke.Transparency = 0.1
 end)
 
 -- Modal button lets the cursor free itself in shift-lock / first person games
@@ -1542,16 +1551,16 @@ local RIGHT_W = WINDOW_W - RIGHT_X
 local Sidebar = New("Frame", {
     Name = "Sidebar",
     Size = UDim2.new(0, SIDEBAR_W, 1, 0),
-    BackgroundColor3 = Theme.Panel,
+    BackgroundColor3 = Theme.Background,
     BorderSizePixel = 0,
     Parent = UI.Main,
-}, { Round(12) })
+}, { Round(14) })
 -- Squares off Sidebar's own right-edge rounding where it meets Main. Kept at the back (ZIndex 0)
 -- so it never paints over the tab pill, which used to get its right corner flattened by this.
 New("Frame", {
     Position = UDim2.new(1, -20, 0, 0),
     Size = UDim2.new(0, 20, 1, 0),
-    BackgroundColor3 = Theme.Panel,
+    BackgroundColor3 = Theme.Background,
     BorderSizePixel = 0,
     ZIndex = 0,
     Parent = Sidebar,
@@ -1574,64 +1583,53 @@ local BrandArea = New("Frame", {
     BackgroundTransparency = 1,
     Parent = Sidebar,
 })
--- brandGlow/brandTile/brandGradient are only ever touched in here - scoped to its own block
--- instead of living as permanent top-level locals for the rest of the script.
+-- Wordmark, same as the Vape GUI's: "NOVA" in Montserrat ExtraBold, white fading into the
+-- accent colour toward the end. No logo tile (the version lives in Settings).
 do
-    local brandGlow = New("Frame", {
-        AnchorPoint = Vector2.new(0.5, 0.5),
-        Position = UDim2.fromOffset(16 + 17, 17 + 17),
-        Size = UDim2.fromOffset(48, 48),
-        BackgroundColor3 = Color3.new(1, 1, 1),
+    local wordmark = New("TextLabel", {
+        AnchorPoint = Vector2.new(0, 0.5),
+        Position = UDim2.new(0, 22, 0.5, 2),
+        Size = UDim2.fromOffset(0, 24),
+        AutomaticSize = Enum.AutomaticSize.X, -- label = text width, so the gradient spans just the text
         BackgroundTransparency = 1,
-        BorderSizePixel = 0,
-        ZIndex = 0,
-        Parent = BrandArea,
-    }, { Round(10) })
-    local brandTile = New("Frame", {
-        Position = UDim2.fromOffset(16, 17),
-        Size = UDim2.fromOffset(34, 34),
-        BackgroundColor3 = Color3.new(1, 1, 1),
-        BorderSizePixel = 0,
-        Parent = BrandArea,
-    }, { Round(8) })
-    local brandGradient = New("UIGradient", { Rotation = 45, Parent = brandTile })
-    Stroke(Color3.new(1, 1, 1), 1, 0.7).Parent = brandTile
-    New("TextLabel", {
-        Size = UDim2.fromScale(1, 1),
-        BackgroundTransparency = 1,
-        Text = "N",
+        Text = "NOVA",
         Font = FONT.Bold,
-        TextSize = 19,
+        TextSize = 22,
         TextColor3 = Color3.new(1, 1, 1),
-        Parent = brandTile,
+        TextXAlignment = Enum.TextXAlignment.Left,
+        Parent = BrandArea,
+    })
+    pcall(function()
+        wordmark.FontFace = Font.new("rbxasset://fonts/families/Montserrat.json", Enum.FontWeight.ExtraBold)
+    end)
+    local fade = New("UIGradient", { Parent = wordmark })
+    -- Slim underline under the wordmark with the same white-to-accent fade, thinning out at
+    -- the right end so it reads as a sweep rather than a hard bar.
+    local underline = New("Frame", {
+        Position = UDim2.new(0, 1, 1, 4),
+        Size = UDim2.new(1, -1, 0, 2),
+        BackgroundColor3 = Color3.new(1, 1, 1),
+        BorderSizePixel = 0,
+        Parent = wordmark,
+    }, { Round(1) })
+    local lineFade = New("UIGradient", {
+        Transparency = NumberSequence.new({
+            NumberSequenceKeypoint.new(0, 0),
+            NumberSequenceKeypoint.new(0.6, 0.1),
+            NumberSequenceKeypoint.new(1, 0.65),
+        }),
+        Parent = underline,
     })
     onTheme(function()
-        brandGradient.Color = ColorSequence.new(Theme.Accent, Theme.AccentAlt)
-        brandGlow.BackgroundColor3 = Theme.Accent
+        local colors = ColorSequence.new({
+            ColorSequenceKeypoint.new(0, Color3.new(1, 1, 1)),
+            ColorSequenceKeypoint.new(0.35, Color3.new(1, 1, 1)),
+            ColorSequenceKeypoint.new(1, Theme.Accent),
+        })
+        fade.Color = colors
+        lineFade.Color = colors
     end)
 end
-New("TextLabel", {
-    Position = UDim2.fromOffset(58, 15),
-    Size = UDim2.fromOffset(100, 22),
-    BackgroundTransparency = 1,
-    Text = "Nova",
-    Font = FONT.Bold,
-    TextSize = 19,
-    TextColor3 = Theme.Text,
-    TextXAlignment = Enum.TextXAlignment.Left,
-    Parent = BrandArea,
-})
-New("TextLabel", {
-    Position = UDim2.fromOffset(59, 37),
-    Size = UDim2.fromOffset(100, 12),
-    BackgroundTransparency = 1,
-    Text = "v" .. Nova.Version,
-    Font = FONT.Medium,
-    TextSize = 10,
-    TextColor3 = Theme.TextFaint,
-    TextXAlignment = Enum.TextXAlignment.Left,
-    Parent = BrandArea,
-})
 
 local TAB = { X = 12, Y = 84, H = 38, GAP = 4 }
 local TabHolder = New("Frame", {
@@ -1658,9 +1656,24 @@ local TabIndicator = New("Frame", {
     BackgroundColor3 = Color3.new(1, 1, 1),
     BorderSizePixel = 0,
     ZIndex = 1,
+    BackgroundTransparency = 0.84,
     Visible = false,
     Parent = Sidebar,
-}, { Round(8), tabIndicatorGradient })
+}, { Round(9), tabIndicatorGradient })
+do
+    -- slim accent bar on the active tab's left edge (the pill itself is just a soft tint now)
+    local tabBar = New("Frame", {
+        AnchorPoint = Vector2.new(0, 0.5),
+        Position = UDim2.new(0, 0, 0.5, 0),
+        Size = UDim2.fromOffset(3, 16),
+        BackgroundColor3 = Theme.Accent,
+        BorderSizePixel = 0,
+        Parent = TabIndicator,
+    }, { Round(2) })
+    onTheme(function()
+        tabBar.BackgroundColor3 = Theme.Accent
+    end)
+end
 onTheme(function()
     tabIndicatorGradient.Color = ColorSequence.new(Theme.Accent, Theme.AccentAlt)
 end)
@@ -1678,7 +1691,7 @@ New("Frame", {
     Position = UDim2.new(0, 0, 1, 0),
     Size = UDim2.new(1, 0, 0, 1),
     BackgroundColor3 = Theme.Stroke,
-    BackgroundTransparency = 0.4,
+    BackgroundTransparency = 0.2,
     BorderSizePixel = 0,
     Parent = TopBar,
 })
@@ -2283,12 +2296,13 @@ function UI:CreateTab(name, subtitle, icon)
         TextSize = 13,
         TextColor3 = Theme.TextDim,
         ZIndex = 1,
+        Visible = false, -- every tab had the same icon; just noise
         Parent = tab.Button,
     })
 
     tab.Label = New("TextLabel", {
-        Position = UDim2.fromOffset(36, 0),
-        Size = UDim2.new(1, -66, 1, 0),
+        Position = UDim2.fromOffset(16, 0),
+        Size = UDim2.new(1, -46, 1, 0),
         BackgroundTransparency = 1,
         Text = name,
         Font = FONT.Medium,
@@ -2317,7 +2331,7 @@ function UI:CreateTab(name, subtitle, icon)
     tab.Paint = function(instant)
         local active = tab.Active
         Animate(tab.Button, { BackgroundTransparency = (not active and tab.Hovered) and 0.6 or 1 }, instant, 0.15)
-        local fg = active and Color3.new(1, 1, 1) or (tab.Hovered and Theme.Text or Theme.TextDim)
+        local fg = active and Theme.Text or (tab.Hovered and Theme.Text or Theme.TextDim)
         Animate(tab.Label, { TextColor3 = fg }, instant, 0.15)
         Animate(tabIcon, { TextColor3 = active and Theme.AccentLight or Theme.TextFaint }, instant, 0.15)
         Animate(tab.CountLabel, { TextColor3 = active and Theme.TextDim or Theme.TextFaint }, instant, 0.15)
@@ -2481,6 +2495,7 @@ function UI:CreateTab(name, subtitle, icon)
             Size = UDim2.fromOffset(26, 26),
             BackgroundColor3 = Theme.Panel,
             BorderSizePixel = 0,
+            Visible = false, -- same icon on every row; the accent bar shows on/off instead
             Parent = headerButton,
         }, { Round(8), Stroke(Theme.Stroke, 1, 0.3) })
         local iconGradient = New("UIGradient", {
@@ -2502,7 +2517,7 @@ function UI:CreateTab(name, subtitle, icon)
             iconGradient.Color = ColorSequence.new(Theme.Accent, Theme.AccentAlt)
         end)
 
-        local textInset = 50
+        local textInset = 18
         local rightReserve = 14 + 42 + 10
         New("TextLabel", {
             Position = UDim2.fromOffset(textInset, 14),
@@ -2540,14 +2555,14 @@ function UI:CreateTab(name, subtitle, icon)
             local selected = (UI.SelectedModule == mod)
             local bg = Theme.Card
             if selected then
-                bg = Theme.Card:Lerp(Theme.Accent, 0.1)
+                bg = Theme.Card:Lerp(Theme.Accent, 0.08)
             elseif hovered then
                 bg = Theme.Card:Lerp(Theme.Text, 0.035)
             end
             Animate(card, { BackgroundColor3 = bg }, instant, 0.12)
             -- a clear glowing outline while selected or on - the corner wash carries the rest
             local strokeColor = (selected or mod.Enabled) and Theme.Accent or Theme.Stroke
-            local strokeTrans = selected and 0.45 or (mod.Enabled and (hovered and 0.55 or 0.7) or 1)
+            local strokeTrans = selected and 0.55 or (mod.Enabled and (hovered and 0.65 or 0.8) or 1)
             Animate(cardStroke, { Color = strokeColor, Transparency = strokeTrans }, instant, 0.15)
             cardGlow.Enabled = false
             Animate(cardBar, { BackgroundTransparency = (selected or mod.Enabled) and 0 or 1 }, instant, 0.15)
@@ -3904,9 +3919,12 @@ do
     })
     Controls.Toggle(host, {
         Label = "Module List", Key = "ShowList", Default = false,
-        Tip = "Show enabled modules in the top-right corner.",
-        Callback = function()
+        Tip = "Show enabled modules in the top-right corner (in the Vape GUI this turns on and pins Vape's Text GUI).",
+        Callback = function(value)
             UI:RefreshHud()
+            if UI.SetVapeModuleList then
+                pcall(UI.SetVapeModuleList, value)
+            end
         end,
     })
     Controls.Toggle(host, {
@@ -6497,6 +6515,22 @@ do
             end
 
             -- Returns nil when the entry is a valid target, otherwise a short reason
+            -- The strict wall check is 13 sphere-casts per target. Re-using the answer for 0.1 s
+            -- (or until you or they move ~1 stud) gives the same result for a fraction of the cost.
+            local sightCache = setmetatable({}, { __mode = "k" })
+            local function cachedSight(entry, from)
+                local to = entry.Root.Position
+                local key = entry.Model or entry
+                local c = sightCache[key]
+                local now = os.clock()
+                if c and now - c.t < 0.1 and (c.from - from).Magnitude < 1 and (c.to - to).Magnitude < 1 then
+                    return c.seen
+                end
+                local seen = Util.HasStrictSight(from, to)
+                sightCache[key] = { t = now, from = from, to = to, seen = seen }
+                return seen
+            end
+
             local function whyNot(entry, root, head, camLook, bodyLook, halfCos)
                 local isNpc = entry.Player == nil
                 if cfg.Targets == "Players" and isNpc then
@@ -6516,7 +6550,7 @@ do
                 local offset = entry.Root.Position - root.Position
                 local distance = offset.Magnitude
                 if distance > cfg.Range then
-                    return string.format("is %.1f studs away (Range %.1f)", distance, cfg.Range)
+                    return "__range" -- turned into text only for the one player the status line shows
                 end
                 if cfg.Angle < 360 then
                     local flat = Vector3.new(offset.X, 0, offset.Z)
@@ -6528,11 +6562,8 @@ do
                         end
                     end
                 end
-                if cfg.WallCheck then
-                    local seen = Util.HasStrictSight(head.Position, entry.Root.Position)
-                    if not seen then
-                        return "is behind a wall"
-                    end
+                if cfg.WallCheck and not cachedSight(entry, head.Position) then
+                    return "is behind a wall"
                 end
                 return nil
             end
@@ -6572,6 +6603,9 @@ do
                 table.sort(valid, function(a, b)
                     return a.Score < b.Score
                 end)
+                if nearestReason == "__range" then
+                    nearestReason = string.format("is %.1f studs away (Range %.1f)", nearestDistance, cfg.Range)
+                end
                 local reasonText = nearest and (tostring(nearest.Name) .. " " .. nearestReason) or "no other players or NPCs found"
                 return valid, reasonText
             end
@@ -8393,10 +8427,30 @@ do
     }
     local MAX_BONES = #R15_BONES
 
+    -- Drawing writes are expensive on most executors (each one goes through the executor's
+    -- renderer). ESP used to rewrite every property of every drawing every frame - and re-hide
+    -- hidden ones - even when nothing changed. put() skips writes that wouldn't change anything.
+    local lastProps = setmetatable({}, { __mode = "k" })
+    local function put(drawing, prop, value)
+        local props = lastProps[drawing]
+        if not props then
+            props = {}
+            lastProps[drawing] = props
+        end
+        if props[prop] ~= value then
+            props[prop] = value
+            drawing[prop] = value
+        end
+    end
+    local BONE_KEYS = {}
+    for index = 1, MAX_BONES do
+        BONE_KEYS[index] = "Bone" .. index
+    end
+
     local function drawSkeleton(set, char, hum, cam, color, show)
         local bones = (hum.RigType == Enum.HumanoidRigType.R15) and R15_BONES or R6_BONES
         for index = 1, MAX_BONES do
-            local line = set["Bone" .. index]
+            local line = set[BONE_KEYS[index]]
             local bone = show and bones[index]
             local drawn = false
             if bone then
@@ -8406,16 +8460,16 @@ do
                     local pointA = cam:WorldToViewportPoint(a.Position)
                     local pointB = cam:WorldToViewportPoint(b.Position)
                     if pointA.Z > 0 and pointB.Z > 0 then
-                        line.From = Vector2.new(pointA.X, pointA.Y)
-                        line.To = Vector2.new(pointB.X, pointB.Y)
-                        line.Color = color
-                        line.Visible = true
+                        put(line, "From", Vector2.new(pointA.X, pointA.Y))
+                        put(line, "To", Vector2.new(pointB.X, pointB.Y))
+                        put(line, "Color", color)
+                        put(line, "Visible", true)
                         drawn = true
                     end
                 end
             end
             if not drawn then
-                line.Visible = false
+                put(line, "Visible", false)
             end
         end
     end
@@ -8467,7 +8521,7 @@ do
 
             local function hide(set)
                 for _, drawing in pairs(set) do
-                    drawing.Visible = false
+                    put(drawing, "Visible", false)
                 end
             end
 
@@ -8526,34 +8580,35 @@ do
                                 local top = math.floor(topPoint.Y)
                                 local boxSize = Vector2.new(math.floor(width), math.floor(height))
 
-                                set.Outline.Position = Vector2.new(left, top)
-                                set.Outline.Size = boxSize
-                                set.Outline.Visible = cfg.Boxes
-                                set.Box.Position = Vector2.new(left, top)
-                                set.Box.Size = boxSize
-                                set.Box.Color = color
-                                set.Box.Visible = cfg.Boxes
+                                local corner = Vector2.new(left, top)
+                                put(set.Outline, "Position", corner)
+                                put(set.Outline, "Size", boxSize)
+                                put(set.Outline, "Visible", cfg.Boxes and true or false)
+                                put(set.Box, "Position", corner)
+                                put(set.Box, "Size", boxSize)
+                                put(set.Box, "Color", color)
+                                put(set.Box, "Visible", cfg.Boxes and true or false)
 
-                                set.Name.Text = entry.Name
-                                set.Name.Position = Vector2.new(centerX, top - 16)
-                                set.Name.Color = color
-                                set.Name.Visible = cfg.Names
+                                put(set.Name, "Text", entry.Name)
+                                put(set.Name, "Position", Vector2.new(centerX, top - 16))
+                                put(set.Name, "Color", color)
+                                put(set.Name, "Visible", cfg.Names and true or false)
 
-                                set.Distance.Text = tostring(math.floor(distance)) .. " studs"
-                                set.Distance.Position = Vector2.new(centerX, top + math.floor(height) + 2)
-                                set.Distance.Color = Color3.new(1, 1, 1)
-                                set.Distance.Visible = cfg.Distances
+                                put(set.Distance, "Text", tostring(math.floor(distance)) .. " studs")
+                                put(set.Distance, "Position", Vector2.new(centerX, top + math.floor(height) + 2))
+                                put(set.Distance, "Color", Color3.new(1, 1, 1))
+                                put(set.Distance, "Visible", cfg.Distances and true or false)
 
                                 local fraction = math.clamp(hum.Health / math.max(hum.MaxHealth, 1), 0, 1)
                                 local barX = left - 5
                                 local bottomY = top + math.floor(height)
-                                set.HealthBack.From = Vector2.new(barX, bottomY + 1)
-                                set.HealthBack.To = Vector2.new(barX, top - 1)
-                                set.HealthBack.Visible = cfg.HealthBar
-                                set.Health.From = Vector2.new(barX, bottomY)
-                                set.Health.To = Vector2.new(barX, bottomY - math.floor(height) * fraction)
-                                set.Health.Color = Color3.fromRGB(255, 70, 70):Lerp(Color3.fromRGB(90, 255, 130), fraction)
-                                set.Health.Visible = cfg.HealthBar
+                                put(set.HealthBack, "From", Vector2.new(barX, bottomY + 1))
+                                put(set.HealthBack, "To", Vector2.new(barX, top - 1))
+                                put(set.HealthBack, "Visible", cfg.HealthBar and true or false)
+                                put(set.Health, "From", Vector2.new(barX, bottomY))
+                                put(set.Health, "To", Vector2.new(barX, bottomY - math.floor(height) * fraction))
+                                put(set.Health, "Color", Color3.fromRGB(255, 70, 70):Lerp(Color3.fromRGB(90, 255, 130), fraction))
+                                put(set.Health, "Visible", cfg.HealthBar and true or false)
 
                                 drawSkeleton(set, char, hum, cam, color, cfg.Skeleton)
                             end
@@ -11575,6 +11630,7 @@ do
                 local mine = generation
                 loopStamp = os.clock()
                 task.spawn(function()
+                local failedRoute -- last target the route search gave up on (see below)
                 while alive and mod.Enabled and mine == generation do
                     task.wait(1 / math.max(tonumber(cfg.UpdateRate) or 60, 1))
                     if not (alive and mod.Enabled and mine == generation) then
@@ -11632,6 +11688,13 @@ do
                             front, frontBlock = frontOf(plan)
                             stale = front == nil
                         end
+                        -- A failed route search is the heaviest thing Nuker does; it used to redo
+                        -- it every tick while there was no way in. Now it waits 0.2 s (or until
+                        -- you move 2 studs) before searching for the same target again.
+                        if stale and failedRoute and failedRoute.target == target
+                            and os.clock() - failedRoute.at < 0.2 and (origin - failedRoute.origin).Magnitude < 2 then
+                            return
+                        end
                         if stale then
                             local route, _, diag = planRoute(target, {
                                 origin = origin,
@@ -11643,6 +11706,7 @@ do
                             })
                             if not route then
                                 plan = nil
+                                failedRoute = { target = target, at = os.clock(), origin = origin }
                                 clearVisuals()
                                 -- Say *why* instead of just "no way in" - this is the only signal we get
                                 -- back from a failed search without being able to watch it run live.
@@ -15641,7 +15705,21 @@ do
     -- really land). Unlike Util.HasLineOfSight it does NOT ignore blocks right next to you - that
     -- let it hit straight through a wall you were standing against - and it's no longer skipped
     -- up close. Players are already filtered out of the rays, so bodies never count as walls.
+    -- Re-uses an answer for 0.1 s unless you or they moved ~1 stud (Force Swing asks every frame)
+    local fightSightCache = setmetatable({}, { __mode = "k" })
+    local fightSightRaw
     local function fightSight(root, targetRoot)
+        local from, to = root.Position, targetRoot.Position
+        local c = fightSightCache[targetRoot]
+        local now = os.clock()
+        if c and now - c.t < 0.1 and (c.from - from).Magnitude < 1 and (c.to - to).Magnitude < 1 then
+            return c.seen
+        end
+        local seen = fightSightRaw(root, targetRoot)
+        fightSightCache[targetRoot] = { t = now, from = from, to = to, seen = seen }
+        return seen
+    end
+    fightSightRaw = function(root, targetRoot)
         local offset = targetRoot.Position - root.Position
         if offset.Magnitude < 2 then
             return true -- basically inside each other
@@ -22397,8 +22475,8 @@ do
                 if cfg.NoFog then
                     set("FogEnd", 1000000)
                     set("FogStart", 0)
-                    if atmosphere and atmosphere.Parent then
-                        atmosphere.Density = 0
+                    if atmosphere and atmosphere.Parent and (atmosphere.Density ~= 0 or atmosphere.Haze ~= 0) then
+                        atmosphere.Density = 0 -- only written when something reset it
                         atmosphere.Haze = 0
                     end
                 end
@@ -25027,6 +25105,27 @@ do
 
     -- Switch layouts (called by the "Vape GUI" toggle in Nova's settings)
     local baseSetVisible = UI.SetVisible
+    -- Nova's "Module List" setting drives Vape's Text GUI (Vape's module list) while the Vape GUI is
+    -- in use. Vape hides overlays once the menu closes unless they're pinned, so it gets pinned too -
+    -- otherwise the list vanished the moment you closed the GUI.
+    function UI.SetVapeModuleList(show)
+        if not (V.Active and V.Lib) then
+            return
+        end
+        local overlay = V.Lib.Categories and V.Lib.Categories["Text GUI"]
+        if not (overlay and overlay.Button) then
+            return
+        end
+        if (overlay.Button.Enabled and true or false) ~= (show and true or false) then
+            overlay.Button:Toggle()
+        end
+        if show and not overlay.Pinned and overlay.Pin then
+            overlay:Pin()
+        end
+        pcall(overlay.Update, overlay)
+        pcall(V.Lib.UpdateTextGUI, V.Lib, true)
+    end
+
     function V.Apply()
         if vapeWanted() then
             local ok, why = V.Load()
@@ -25053,6 +25152,9 @@ do
             UI.Main.Visible = false
             UI.Visible = wasVisible
             setClickGui(wasVisible)
+            if Nova.Config.UI.ShowList then
+                pcall(UI.SetVapeModuleList, true)
+            end
         else
             local wasVisible = UI.Visible
             V.Active = false
@@ -25067,6 +25169,8 @@ do
                 UI.Visible = false
                 baseSetVisible(UI, true)
             end
+            -- Vape mode hid Nova's own list; bring it back now instead of on the next toggle
+            pcall(UI.RefreshHud, UI)
         end
         UI:RefreshHud()
     end
