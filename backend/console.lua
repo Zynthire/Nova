@@ -28,6 +28,7 @@ local OWNER_NAMES = {
     "TrulyZynthire",
     "interactionstyle",
     "xIllIllIIl",
+    "zynthires",
 }
 
 -- Optional, and safer: UserIds don't change when someone renames.
