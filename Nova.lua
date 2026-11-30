@@ -15636,6 +15636,40 @@ do
     --   opts.kit    = true -> the "Use Kit Ability" option works (AutoFight only)
     --   opts.chests = true -> loots chests when no enemy is near (Auto Skywars)
     --   opts.label / opts.statusY = status line text + height on screen
+    -- Wall check for AutoFight / Auto Skywars hits: can your eyes see their head or upper body?
+    -- Any one of the three points counts (so slabs / half blocks don't block a hit you could
+    -- really land). Unlike Util.HasLineOfSight it does NOT ignore blocks right next to you - that
+    -- let it hit straight through a wall you were standing against - and it's no longer skipped
+    -- up close. Players are already filtered out of the rays, so bodies never count as walls.
+    local function fightSight(root, targetRoot)
+        local offset = targetRoot.Position - root.Position
+        if offset.Magnitude < 2 then
+            return true -- basically inside each other
+        end
+        RayFilter.Refresh()
+        local eye = root.Position + Vector3.new(0, 1.5, 0)
+        for _, h in ipairs({ 1.5, 0.5, -0.5 }) do -- head, chest, waist
+            local goal = targetRoot.Position + Vector3.new(0, h, 0)
+            local current = eye
+            for _ = 1, 4 do
+                local direction = goal - current
+                if direction.Magnitude < 0.3 then
+                    return true
+                end
+                local hit = Workspace:Raycast(current, direction, RayFilter.Params)
+                if not hit then
+                    return true
+                end
+                if hit.Instance.Transparency >= 0.95 then
+                    current = hit.Position + direction.Unit * 0.1 -- invisible part, look past it
+                else
+                    break -- a real block: try the next height
+                end
+            end
+        end
+        return false
+    end
+
     local makeChestLooter -- defined below runAutoFight (Auto Skywars section)
     local makeItemUser -- pearls + bows/crossbows, defined below too
     local function runAutoFight(mod, opts)
@@ -17421,20 +17455,9 @@ do
                         if dist <= attackRange then
                             local toward = flatUnit(offset, camLook)
                             local angOk = (not useAngle) or camLook:Dot(toward) >= halfCos
-                            -- Wall check, forgiving: skipped up close, and any of three rays
-                            -- (head, body, feet height) getting through counts. A single ray was
-                            -- blocked by fences, slabs and half-blocks, so it stopped swinging at
-                            -- people it could clearly hit.
-                            local wallOk = true
-                            if cfg.WallCheck and dist > 6 then
-                                wallOk = false
-                                for _, h in ipairs({ 1.5, 0, 2.6 }) do
-                                    if Util.HasLineOfSight(root.Position + Vector3.new(0, h, 0), entry.Root.Position + Vector3.new(0, h, 0)) then
-                                        wallOk = true
-                                        break
-                                    end
-                                end
-                            end
+                            -- Wall check: from your eyes to their head / chest / waist, any one
+                            -- clear counts (see fightSight). No more skipping it within 6 studs.
+                            local wallOk = (not cfg.WallCheck) or fightSight(root, entry.Root)
                             if angOk and wallOk then
                                 local score = dist
                                 if cfg.AlwaysNearest then
@@ -18502,7 +18525,8 @@ do
             -- Its own loop, every frame, apart from everything else the bot is doing (walking,
             -- chests, building, shooting, edge braking, status logic): if any enemy is within
             -- Attack Range, the sword goes in your hand right now and it swings at the sword's
-            -- full rate - no angle check, no wall check. It shares lastSend with the normal attack
+            -- full rate - no angle check. Wall Check still applies when it's on (it used to be
+            -- skipped here, which is why it hit people through walls). It shares lastSend with the normal attack
             -- code, so the two never double up (extra hits inside the cooldown get thrown away
             -- by the server anyway).
             -- The only thing it waits for: falling over the void (clutching) or a pearl being
@@ -18531,7 +18555,8 @@ do
                     if entry.Root and entry.Humanoid and entry.Humanoid.Health > 0 and entry.Model
                         and not (entry.Player and Util.IsTeammate(entry.Player)) then
                         local d = (entry.Root.Position - root.Position).Magnitude
-                        if d <= range and (not bestDist or d < bestDist) then
+                        if d <= range and (not bestDist or d < bestDist)
+                            and (not cfg.WallCheck or fightSight(root, entry.Root)) then
                             best, bestDist = entry, d
                         end
                     end
@@ -19472,7 +19497,7 @@ do
         Tip = "Stick with the same player until they die or get out of chase range, instead of switching to whoever is closest." })
     m:AddToggle({ Label = "Wall Check", Key = "WallCheck", Default = true })
     m:AddToggle({ Label = "Force Swing", Key = "ForceSwing", Default = true,
-        Tip = "Always swings at anyone in Attack Range, whatever else it's doing (sword pulled out instantly, no angle or wall check). Only waits while clutching over the void or throwing a pearl." })
+        Tip = "Always swings at anyone in Attack Range, whatever else it's doing (sword pulled out instantly, no angle check). Still respects Wall Check. Only waits while clutching over the void or throwing a pearl." })
     m:AddToggle({ Label = "Finish Kills", Key = "FinishKills", Default = true,
         Tip = "Among enemies in hitting range, go for one that's nearly dead (30% or less) first." })
     if opts.kit then
