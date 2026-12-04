@@ -5195,6 +5195,7 @@ local Bedwars = {
     Reason = "not checked yet",
     RetryAt = 0,
     ReachLimit = 22,                  -- the server's own sword reach (read from the game when possible)
+    ReachBase = nil,                  -- the game's ORIGINAL reach, never changed by the Reach module
 }
 
 do
@@ -5295,6 +5296,9 @@ do
                 local reach = require(child(TS, "combat", "combat-constant")).CombatConstant.RAYCAST_SWORD_CHARACTER_DISTANCE
                 if type(reach) == "number" and reach > 0 then
                     Bedwars.ReachLimit = reach
+                    if not Bedwars.ReachBase then
+                        Bedwars.ReachBase = reach
+                    end
                 end
             end)
 
@@ -5421,8 +5425,9 @@ do
 
             -- Reach spoof: report selfPosition closer along the real path
             -- so the server sees <= ~14.4 studs. Keeps first-person strafing working.
-            local limit = (type(Bedwars.ReachLimit) == "number" and Bedwars.ReachLimit > 0)
-                and (Bedwars.ReachLimit - 0.01)
+            local realReach = Bedwars.ReachBase or Bedwars.ReachLimit
+            local limit = (type(realReach) == "number" and realReach > 0)
+                and (realReach - 0.01)
                 or 14.39
             local dir = offset.Unit
             reportedSelf = selfPos
@@ -5757,23 +5762,44 @@ do
             -- writes slot 6, but the slot moves whenever Bedwars updates that function, and writing
             -- the wrong slot silently does nothing - a big part of "hitboxes do nothing". So the
             -- slot holding the default size (3.8) is looked up once and remembered.
-            local regionSlot
+            -- The slot is also saved in getgenv(): after a reinject without a clean shutdown the
+            -- size is still the expanded value (not 3.8), so a fresh search can't find it and used to
+            -- fall back to guessing slot 6 - writing the wrong number and doing nothing.
+            local regionSlot, regionFn
             local function findRegionSlot(swing)
-                if regionSlot then
+                if regionSlot and regionFn == swing then
                     return regionSlot
+                end
+                regionSlot, regionFn = nil, swing
+                local saved = getgenv().NovaSwordRegionSlot
+                if type(saved) == "number" then
+                    local okSaved, value = pcall(debug.getconstant, swing, saved)
+                    if okSaved and type(value) == "number" and value >= SWORD_REGION_DEFAULT - 0.001 and value <= 12 then
+                        regionSlot = saved
+                        return saved
+                    end
                 end
                 local ok, constants = pcall(debug.getconstants, swing)
                 if ok and type(constants) == "table" then
                     for index, value in pairs(constants) do
                         if type(value) == "number" and math.abs(value - SWORD_REGION_DEFAULT) < 0.001 then
                             regionSlot = index
-                            return index
+                            break
                         end
                     end
                 end
-                local okSix, six = pcall(debug.getconstant, swing, 6)
-                if okSix and type(six) == "number" then
-                    regionSlot = 6
+                if not regionSlot then
+                    -- executors without getconstants: walk the slots one by one
+                    for index = 1, 80 do
+                        local okOne, value = pcall(debug.getconstant, swing, index)
+                        if okOne and type(value) == "number" and math.abs(value - SWORD_REGION_DEFAULT) < 0.001 then
+                            regionSlot = index
+                            break
+                        end
+                    end
+                end
+                if regionSlot then
+                    getgenv().NovaSwordRegionSlot = regionSlot
                 end
                 return regionSlot
             end
@@ -5784,7 +5810,9 @@ do
                     local slot = findRegionSlot(swing)
                     assert(slot, "swing size not found")
                     local value = on and math.max((tonumber(cfg.Expand) or 14.4) / 3, SWORD_REGION_DEFAULT) or SWORD_REGION_DEFAULT
-                    if value ~= lastRegion then
+                    -- compare with what's really there, not just what we last wrote (the game can reset it)
+                    local okNow, current = pcall(debug.getconstant, swing, slot)
+                    if value ~= lastRegion or not okNow or current ~= value then
                         debug.setconstant(swing, slot, value)
                         lastRegion = value
                     end
@@ -6331,6 +6359,16 @@ do
                     due = math.max(openAt or 0, strike.gridDue or 0,
                         (strike.lastSent or 0) + hi * SERVER_TICK + math.max((strike.guard or 0) - SERVER_TICK, 0))
                 end
+                -- Cold-start / bad-anchor guard: never park the next send more than one guaranteed-
+                -- accepted interval past the last hit. `hi` ticks is already the safe pace (>= the
+                -- real cooldown), so clamping only the MAX wait can't make a hit go out early - it
+                -- can't cause ghosts and doesn't touch normal timing. This is what kills the ~1 s
+                -- dead spot right after the first hit (before any latency samples exist).
+                if strike.lastSent and strike.lastSent > 0 then
+                    local _, hiTicks = tickRange()
+                    due = math.min(due, strike.lastSent + (hiTicks + 1) * SERVER_TICK)
+                end
+
                 local left = due - os.clock()
                 -- Less than a frame to go: wait it out so the send isn't a whole frame late
                 if left > 0 and left < math.min(strike.frame or SERVER_TICK, SERVER_TICK) then
@@ -6515,22 +6553,6 @@ do
             end
 
             -- Returns nil when the entry is a valid target, otherwise a short reason
-            -- The strict wall check is 13 sphere-casts per target. Re-using the answer for 0.1 s
-            -- (or until you or they move ~1 stud) gives the same result for a fraction of the cost.
-            local sightCache = setmetatable({}, { __mode = "k" })
-            local function cachedSight(entry, from)
-                local to = entry.Root.Position
-                local key = entry.Model or entry
-                local c = sightCache[key]
-                local now = os.clock()
-                if c and now - c.t < 0.1 and (c.from - from).Magnitude < 1 and (c.to - to).Magnitude < 1 then
-                    return c.seen
-                end
-                local seen = Util.HasStrictSight(from, to)
-                sightCache[key] = { t = now, from = from, to = to, seen = seen }
-                return seen
-            end
-
             local function whyNot(entry, root, head, camLook, bodyLook, halfCos)
                 local isNpc = entry.Player == nil
                 if cfg.Targets == "Players" and isNpc then
@@ -6562,7 +6584,7 @@ do
                         end
                     end
                 end
-                if cfg.WallCheck and not cachedSight(entry, head.Position) then
+                if cfg.WallCheck and not Util.HasStrictSight(head.Position, entry.Root.Position) then
                     return "is behind a wall"
                 end
                 return nil
@@ -6960,6 +6982,10 @@ do
     local JUMP_SPEED = 42.6          -- upward speed of a Bedwars jump
     local FLOATY_MARKER = "rbxassetid://8200754399"
     local MAX_LEAD_SPEED = 60        -- a target never leads faster than this horizontally
+    -- Projectile Aimbot's default horizontal lead is 85% of the target's current speed, not 100%:
+    -- people strafe and turn while the arrow is in the air, so a full straight-line lead overshot
+    -- on longer shots. (Custom Predictions still uses exactly the percentages you set.)
+    local DEFAULT_LEAD = 0.85
 
     local function wordSet(text)
         local list = {}
@@ -7450,6 +7476,9 @@ do
                 end
 
                 local flat = Vector3.new(vel.X, 0, vel.Z)
+                if not cfg.CustomPredictions then
+                    flat = flat * DEFAULT_LEAD
+                end
                 if flat.Magnitude > MAX_LEAD_SPEED then
                     flat = flat.Unit * MAX_LEAD_SPEED
                 end
@@ -8785,6 +8814,7 @@ do
         local GEN_TAGS = {
             "iron-generator", "diamond-generator", "emerald-generator",
             "IronGenerator", "DiamondGenerator", "EmeraldGenerator", "generator",
+            "ItemSpawner", "item-spawner", "ItemGenerator", "item-generator",
         }
         local ITEM_NAMES = { iron = "Iron", diamond = "Diamond", emerald = "Emerald" }
 
@@ -8793,6 +8823,38 @@ do
             if text:find("diamond", 1, true) then return "diamond" end
             if text:find("emerald", 1, true) then return "emerald" end
             if text:find("iron", 1, true) then return "iron" end
+            return nil
+        end
+
+        -- Works out iron / diamond / emerald from everything the generator carries: the tag or
+        -- name, any attribute name or value, and the names of the parts inside it. nil = unknown
+        -- (worked out later from what it drops). It used to fall back to "iron" for anything it
+        -- couldn't read, so diamond and emerald generators were labelled as iron.
+        local function genKindOf(inst, hint)
+            local kind = kindFrom(hint) or kindFrom(inst.Name)
+            if kind then
+                return kind
+            end
+            local okAttrs, attrs = pcall(inst.GetAttributes, inst)
+            if okAttrs and type(attrs) == "table" then
+                for key, value in pairs(attrs) do
+                    kind = kindFrom(key) or (type(value) == "string" and kindFrom(value)) or nil
+                    if kind then
+                        return kind
+                    end
+                end
+            end
+            local checked = 0
+            for _, child in ipairs(inst:GetDescendants()) do
+                kind = kindFrom(child.Name)
+                if kind then
+                    return kind
+                end
+                checked = checked + 1
+                if checked > 60 then
+                    break
+                end
+            end
             return nil
         end
 
@@ -8833,11 +8895,7 @@ do
                     if gens[inst] then
                         return
                     end
-                    local kind = kindFrom(hint) or kindFrom(inst.Name)
-                    if not kind then
-                        local id = inst:GetAttribute("Id") or inst:GetAttribute("GeneratorId") or inst:GetAttribute("ItemType")
-                        kind = kindFrom(id) or "iron"
-                    end
+                    local kind = genKindOf(inst, hint) -- may be nil until it drops something
                     local label = New("TextLabel", {
                         Name = "NovaGenerator",
                         AnchorPoint = Vector2.new(0.5, 0.5),
@@ -8848,7 +8906,7 @@ do
                         BorderSizePixel = 0,
                         Font = Enum.Font.GothamMedium,
                         TextSize = 14,
-                        TextColor3 = KIND_COLORS[kind],
+                        TextColor3 = KIND_COLORS[kind] or Theme.Text,
                         TextStrokeTransparency = 0.6,
                         Visible = false,
                         ZIndex = 20,
@@ -8860,11 +8918,20 @@ do
                             PaddingTop = UDim.new(0, 2), PaddingBottom = UDim.new(0, 2),
                         }),
                     })
-                    gens[inst] = { Label = label, Kind = kind, Pos = positionOf(inst), Text = ITEM_NAMES[kind] .. " Generator" }
+                    gens[inst] = { Label = label, Kind = kind, Pos = positionOf(inst),
+                        Text = (kind and ITEM_NAMES[kind] .. " " or "") .. "Generator" }
                 end
 
                 -- finding generators: by tag, else by name (only the outermost "generator" object,
                 -- not every part inside it). Runs every 3 s, not every frame.
+                -- The name scan walks the whole map, so it runs every 10 s (tags every 3 s). It used
+                -- to be skipped entirely once ANY tagged generator existed, which is why diamond /
+                -- emerald generators (often untagged) never showed up next to the team iron ones.
+                local lastNameScan, nameFound = -math.huge, {}
+                local function isGenName(name)
+                    name = name:lower()
+                    return name:find("generator", 1, true) or name:find("spawner", 1, true)
+                end
                 local function discover()
                     local found = {}
                     for _, tag in ipairs(GEN_TAGS) do
@@ -8875,21 +8942,47 @@ do
                             end
                         end
                     end
-                    if next(found) == nil then
-                        for _, inst in ipairs(Workspace:GetDescendants()) do
-                            if (inst:IsA("BasePart") or inst:IsA("Model"))
-                                and inst.Name:lower():find("generator", 1, true) then
+                    if os.clock() - lastNameScan > 10 then
+                        lastNameScan = os.clock()
+                        local fresh = {}
+                        -- spread over several frames (yields every 1500 objects) so the map walk
+                        -- never causes a frame hitch
+                        for index, inst in ipairs(Workspace:GetDescendants()) do
+                            if index % 1500 == 0 then
+                                task.wait()
+                                if not running then
+                                    return
+                                end
+                            end
+                            if inst.Parent and (inst:IsA("BasePart") or inst:IsA("Model")) and isGenName(inst.Name) then
                                 local parent, nested = inst.Parent, false
                                 while parent and parent ~= Workspace do
-                                    if parent.Name:lower():find("generator", 1, true) then
+                                    if isGenName(parent.Name) then
                                         nested = true
                                         break
                                     end
                                     parent = parent.Parent
                                 end
                                 if not nested then
-                                    found[inst] = inst.Name
+                                    fresh[inst] = inst.Name
                                 end
+                            end
+                        end
+                        nameFound = fresh
+                    end
+                    for inst, hint in pairs(nameFound) do
+                        if inst.Parent and not found[inst] then
+                            -- skip it if it sits inside something a tag already found
+                            local parent, inside = inst.Parent, false
+                            while parent and parent ~= Workspace do
+                                if found[parent] then
+                                    inside = true
+                                    break
+                                end
+                                parent = parent.Parent
+                            end
+                            if not inside then
+                                found[inst] = hint
                             end
                         end
                     end
@@ -8925,7 +9018,7 @@ do
                             for inst, g in pairs(gens) do
                                 if g.Pos and (pos - g.Pos).Magnitude <= radius then
                                     local itemType = drop:GetAttribute("ItemType") or drop:GetAttribute("itemType")
-                                    local kind = kindFrom(itemType) or kindFrom(drop.Name) or g.Kind
+                                    local kind = kindFrom(itemType) or kindFrom(drop.Name) or g.Kind or "iron"
                                     local amount = tonumber(drop:GetAttribute("Amount") or drop:GetAttribute("ItemAmount")
                                         or drop:GetAttribute("amount")) or 1
                                     totals[inst][kind] = (totals[inst][kind] or 0) + amount
@@ -8936,14 +9029,23 @@ do
                     end
                     for inst, g in pairs(gens) do
                         local parts = {}
+                        local most, mostKind = 0, nil
                         for _, kind in ipairs({ "emerald", "diamond", "iron" }) do
                             local n = totals[inst][kind]
                             if n and n > 0 then
                                 parts[#parts + 1] = n .. " " .. ITEM_NAMES[kind]
+                                if n > most then
+                                    most, mostKind = n, kind
+                                end
                             end
                         end
+                        if not g.Kind and mostKind then
+                            -- type wasn't readable from the generator itself: use what it drops
+                            g.Kind = mostKind
+                            g.Label.TextColor3 = KIND_COLORS[mostKind]
+                        end
                         local contents = #parts > 0 and table.concat(parts, ", ") or "Empty"
-                        g.Text = ITEM_NAMES[g.Kind] .. " Generator | " .. contents
+                        g.Text = (g.Kind and ITEM_NAMES[g.Kind] .. " " or "") .. "Generator | " .. contents
                     end
                 end
 
@@ -8988,7 +9090,7 @@ do
                                     g.Box = New("BoxHandleAdornment", {
                                         Adornee = part, AlwaysOnTop = true, ZIndex = 4,
                                         Size = part.Size + Vector3.new(0.25, 0.25, 0.25),
-                                        Color3 = KIND_COLORS[g.Kind], Transparency = 0.6, Parent = UI.Gui,
+                                        Color3 = KIND_COLORS[g.Kind] or Theme.Text, Transparency = 0.6, Parent = UI.Gui,
                                     })
                                 end
                             end
@@ -11630,7 +11732,6 @@ do
                 local mine = generation
                 loopStamp = os.clock()
                 task.spawn(function()
-                local failedRoute -- last target the route search gave up on (see below)
                 while alive and mod.Enabled and mine == generation do
                     task.wait(1 / math.max(tonumber(cfg.UpdateRate) or 60, 1))
                     if not (alive and mod.Enabled and mine == generation) then
@@ -11688,13 +11789,6 @@ do
                             front, frontBlock = frontOf(plan)
                             stale = front == nil
                         end
-                        -- A failed route search is the heaviest thing Nuker does; it used to redo
-                        -- it every tick while there was no way in. Now it waits 0.2 s (or until
-                        -- you move 2 studs) before searching for the same target again.
-                        if stale and failedRoute and failedRoute.target == target
-                            and os.clock() - failedRoute.at < 0.2 and (origin - failedRoute.origin).Magnitude < 2 then
-                            return
-                        end
                         if stale then
                             local route, _, diag = planRoute(target, {
                                 origin = origin,
@@ -11706,7 +11800,6 @@ do
                             })
                             if not route then
                                 plan = nil
-                                failedRoute = { target = target, at = os.clock(), origin = origin }
                                 clearVisuals()
                                 -- Say *why* instead of just "no way in" - this is the only signal we get
                                 -- back from a failed search without being able to watch it run live.
@@ -14815,84 +14908,161 @@ do
     -- "doing nothing" - this one resolves the table once, reapplies every frame the way aero's
     -- does (the game can reset it), and reads the value back after writing so a rejected write
     -- (a frozen/read-only table) shows up on the status line instead of just failing quietly.
+    -- Reach, done the way aerov4 does it (the version that works):
+    --  1. raises the game's RAYCAST_SWORD_CHARACTER_DISTANCE to Range + 2 so the client looks
+    --     further for a target when you click,
+    --  2. hooks SwordController.getTargetInRegion so the game's own swing search uses that range,
+    --  3. hooks SwordController.swingSwordAtMouse (fires on every click) and, for a target past
+    --     normal sword reach, sends the hit itself with selfPosition moved toward the target so the
+    --     server sees it inside its real reach. Everything is put back when Reach turns off.
     local reach = Tabs.Combat:CreateModule({
         Name = "Reach",
-        Description = "Extends the client's own sword/mine reach constant (closet — keep Extra low).",
+        Description = "Hit players further away with your own clicks (same method as aerov4).",
         OnEnable = function(mod)
             local cfg = mod.Config
             local setStatus = makeStatusLabel(mod, "Reach", -220)
-            local cc, key, baseValue = nil, nil, nil
-            local lastWritten = nil
+            assert(Bedwars.Resolve(), "Bedwars not loaded")
+            local controller = Bedwars.SwordController
+            assert(controller, "SwordController not found")
 
-            local function resolve()
-                if cc and key then
-                    return true
+            local cc, oldReach
+            pcall(function()
+                local pack = require(service("ReplicatedStorage").TS.combat["combat-constant"])
+                cc = (type(pack) == "table" and pack.CombatConstant) or pack
+            end)
+            if type(cc) == "table" and type(cc.RAYCAST_SWORD_CHARACTER_DISTANCE) == "number" then
+                oldReach = Bedwars.ReachBase or cc.RAYCAST_SWORD_CHARACTER_DISTANCE
+                Bedwars.ReachBase = oldReach
+            end
+            local function writeReach(value)
+                if type(cc) ~= "table" then
+                    return
                 end
-                local ok = pcall(function()
-                    local TS = ReplicatedStorage:FindFirstChild("TS")
-                    local modu = TS and TS:FindFirstChild("combat") and TS.combat:FindFirstChild("combat-constant")
-                    if not modu then
-                        return
+                pcall(function()
+                    if table.isfrozen(cc) and setreadonly then
+                        setreadonly(cc, false)
                     end
-                    local pack = require(modu)
-                    local pickedCc = (type(pack) == "table" and pack.CombatConstant) or pack
-                    if type(pickedCc) ~= "table" then
-                        return
-                    end
-                    local pickedKey = "RAYCAST_SWORD_CHARACTER_DISTANCE"
-                    if type(pickedCc[pickedKey]) ~= "number" then
-                        -- Field name can shift between game updates - fall back to scanning for it
-                        for k, v in pairs(pickedCc) do
-                            if type(v) == "number" and v > 10 and v < 30 and type(k) == "string"
-                                and (k:lower():find("sword", 1, true) or k:lower():find("ray", 1, true)) then
-                                pickedKey = k
-                                break
+                    cc.RAYCAST_SWORD_CHARACTER_DISTANCE = value
+                end)
+            end
+            local function range()
+                return math.clamp(tonumber(cfg.Range) or 18, 0, 20)
+            end
+
+            local lastExtendedAt, lastInfo = 0, ""
+            local function extendedSwing()
+                local char, hum, root = Util.GetCharacter(LocalPlayer)
+                if not (char and hum and hum.Health > 0 and root) then
+                    return
+                end
+                local item, meta = Bedwars.GetHeldSword()
+                local sword = item and type(meta) == "table" and meta.sword
+                if not sword or sword.chargedAttack or controller.disableSwingState then
+                    return
+                end
+                local native = (type(sword.attackRange) == "number" and sword.attackRange > 0) and sword.attackRange
+                    or oldReach or 14.4
+                local maxRange = range()
+                if maxRange <= native then
+                    return
+                end
+                -- target closest to your cursor, in range and not behind a wall
+                local cam = Workspace.CurrentCamera
+                local mouse = UserInputService:GetMouseLocation()
+                local best, bestScore
+                for _, entry in ipairs(Util.GetTargets(cfg.NPCs and "Players + NPCs" or "Players")) do
+                    if not (cfg.TeamCheck and entry.Player and Util.IsTeammate(entry.Player)) then
+                        local dist = (entry.Root.Position - root.Position).Magnitude
+                        if dist > native + 0.05 and dist <= maxRange
+                            and (not cfg.WallCheck or Util.HasLineOfSight(root.Position, entry.Root.Position)) then
+                            local score = dist
+                            if cam then
+                                local screen, onScreen = cam:WorldToViewportPoint(entry.Root.Position)
+                                score = onScreen and (Vector2.new(screen.X, screen.Y) - mouse).Magnitude or 1e6 + dist
+                            end
+                            if not bestScore or score < bestScore then
+                                best, bestScore = entry, score
                             end
                         end
                     end
-                    if type(pickedCc[pickedKey]) == "number" then
-                        cc, key, baseValue = pickedCc, pickedKey, pickedCc[pickedKey]
-                    end
-                end)
-                return ok and cc ~= nil
+                end
+                if not best then
+                    return
+                end
+                -- one far hit per sword cooldown (fury potion = 0.8x)
+                local fury = char:GetAttribute("StatusEffect_fury_potion")
+                fury = (type(fury) == "number" and fury > Workspace:GetServerTimeNow()) or fury == true
+                local delayTime = math.max(0.11, (sword.attackSpeed or 0.3) * (fury and 0.8 or 1))
+                if os.clock() - lastExtendedAt < delayTime then
+                    return
+                end
+                local targetPos = best.Root.Position
+                local offset = targetPos - root.Position
+                local distance = offset.Magnitude
+                local direction = offset.Unit
+                local shifted = root.Position + direction * math.max(distance - native + 0.001, 0)
+                local ok = Bedwars.SendHit(item, best.Model, root.Position, targetPos, { Self = shifted, Dir = direction })
+                if ok then
+                    lastExtendedAt = os.clock()
+                    lastInfo = string.format(" | hit %s at %.1f", tostring(best.Name), distance)
+                else
+                    lastInfo = " | far hit failed to send"
+                end
             end
 
-            mod.Maid:Give(RunService.Heartbeat:Connect(function()
-                if not Bedwars.Resolve() then
-                    setStatus(cfg.StatusLine, "waiting for Bedwars")
-                    return
-                end
-                if not resolve() then
-                    setStatus(cfg.StatusLine, "combat-constant not found (Bedwars update?)")
-                    return
-                end
-                local extra = tonumber(cfg.Extra) or 1.5
-                local target = math.clamp(baseValue + extra, 12, 20)
-                if cc[key] ~= target then
-                    pcall(function()
-                        cc[key] = target
-                    end)
-                end
-                lastWritten = target
-                Bedwars.ReachLimit = target
-                if cc[key] == target then
-                    setStatus(cfg.StatusLine, string.format("%.1f studs (base %.1f +%.1f)", target, baseValue, extra))
-                else
-                    -- Write didn't stick - most likely the table is read-only on this game version
-                    setStatus(cfg.StatusLine, string.format("blocked by the game (still %.1f)", tonumber(cc[key]) or -1))
-                end
-            end))
-            mod.Maid:Give(function()
-                pcall(function()
-                    if cc and key and baseValue and cc[key] == lastWritten then
-                        cc[key] = baseValue
+            local oldSwing = controller.swingSwordAtMouse
+            if type(oldSwing) == "function" then
+                controller.swingSwordAtMouse = function(self, ...)
+                    if tick() - (self.lastSwing or 0) >= 0.111111111 then
+                        pcall(extendedSwing)
                     end
-                end)
-                Bedwars.ReachLimit = (type(baseValue) == "number") and baseValue or Bedwars.ReachLimit
+                    return oldSwing(self, ...)
+                end
+            end
+            local oldRegion = controller.getTargetInRegion
+            if type(oldRegion) == "function" then
+                controller.getTargetInRegion = function(self, r, ...)
+                    local cur = type(cc) == "table" and cc.RAYCAST_SWORD_CHARACTER_DISTANCE
+                    if type(r) == "number" and type(cur) == "number" and cur > (oldReach or 14.4) then
+                        r = math.max(r, cur - 2)
+                    end
+                    return oldRegion(self, r, ...)
+                end
+            end
+            mod.Maid:Give(function()
+                if type(oldSwing) == "function" and controller.swingSwordAtMouse ~= oldSwing then
+                    controller.swingSwordAtMouse = oldSwing
+                end
+                if type(oldRegion) == "function" and controller.getTargetInRegion ~= oldRegion then
+                    controller.getTargetInRegion = oldRegion
+                end
+                if oldReach then
+                    writeReach(oldReach)
+                end
             end)
+
+            -- keep the constant at Range + 2 (the game can reset it); cheap check twice a second
+            local acc = 1
+            mod.Maid:Give(RunService.Heartbeat:Connect(function(dt)
+                acc = acc + dt
+                if acc < 0.5 then
+                    return
+                end
+                acc = 0
+                local want = range() + 2
+                if type(cc) == "table" and cc.RAYCAST_SWORD_CHARACTER_DISTANCE ~= want then
+                    writeReach(want)
+                end
+                local hooked = controller.swingSwordAtMouse ~= oldSwing
+                setStatus(cfg.StatusLine, string.format("%.1f studs%s%s", range(),
+                    hooked and "" or " | click hook missing", lastInfo))
+            end))
         end,
     })
-    reach:AddSlider({ Label = "Extra Reach", Key = "Extra", Min = 0, Max = 4, Default = 1.5, Step = 0.1, Suffix = " studs", Tip = "Added on top of the real value (reads it live, usually ~12-14.4). Only affects manual swings/mining, not Kill Aura. Keep ≤2 for closet." })
+    reach:AddSlider({ Label = "Range", Key = "Range", Min = 0, Max = 20, Default = 18, Step = 0.1, Suffix = " studs", Tip = "How far your clicks can hit. Normal sword reach is ~14.4." })
+    reach:AddToggle({ Label = "Wall Check", Key = "WallCheck", Default = true, Tip = "Don't reach through walls." })
+    reach:AddToggle({ Label = "Team Check", Key = "TeamCheck", Default = true })
+    reach:AddToggle({ Label = "Hit NPCs", Key = "NPCs", Default = false })
     reach:AddToggle({ Label = "Status Line", Key = "StatusLine", Default = true })
 
 
@@ -15705,21 +15875,7 @@ do
     -- really land). Unlike Util.HasLineOfSight it does NOT ignore blocks right next to you - that
     -- let it hit straight through a wall you were standing against - and it's no longer skipped
     -- up close. Players are already filtered out of the rays, so bodies never count as walls.
-    -- Re-uses an answer for 0.1 s unless you or they moved ~1 stud (Force Swing asks every frame)
-    local fightSightCache = setmetatable({}, { __mode = "k" })
-    local fightSightRaw
     local function fightSight(root, targetRoot)
-        local from, to = root.Position, targetRoot.Position
-        local c = fightSightCache[targetRoot]
-        local now = os.clock()
-        if c and now - c.t < 0.1 and (c.from - from).Magnitude < 1 and (c.to - to).Magnitude < 1 then
-            return c.seen
-        end
-        local seen = fightSightRaw(root, targetRoot)
-        fightSightCache[targetRoot] = { t = now, from = from, to = to, seen = seen }
-        return seen
-    end
-    fightSightRaw = function(root, targetRoot)
         local offset = targetRoot.Position - root.Position
         if offset.Magnitude < 2 then
             return true -- basically inside each other
@@ -23119,6 +23275,366 @@ do
     trapEsp:AddSlider({ Label = "Icon Size", Key = "Size", Min = 18, Max = 50, Step = 2, Default = 30, Suffix = " px", Callback = rebuild })
     trapEsp:AddToggle({ Label = "Labels", Key = "Labels", Default = true, Tip = "Writes the trap type under the icon.", Callback = rebuild })
     trapEsp:AddLabel("Your own and your team's traps are left out.")
+end
+
+-- ====================== MODULE: SKIN CHANGER ======================
+-- Ported from aerov4's SkinChanger: pick any skin for each of your items, sounds included.
+-- Client side only - only you see it. The skin list is read from the game when Nova loads.
+do
+    local ReplicatedStorage = service("ReplicatedStorage")
+
+    local skinMetaFn
+    local function getItemSkinMeta(skin)
+        if skinMetaFn == nil then
+            skinMetaFn = false
+            pcall(function()
+                for _, m in ipairs(ReplicatedStorage.TS.games.bedwars["item-skin"]:GetDescendants()) do
+                    if m:IsA("ModuleScript") then
+                        local ok, res = pcall(require, m)
+                        if ok and type(res) == "table" and type(res.getItemSkinMeta) == "function" then
+                            skinMetaFn = res.getItemSkinMeta
+                            break
+                        end
+                    end
+                end
+            end)
+        end
+        if not skinMetaFn then
+            return nil
+        end
+        local ok, res = pcall(skinMetaFn, skin)
+        return ok and res or nil
+    end
+
+    local soundBackup = {}
+    local function applySkinSounds(itemType, skin)
+        local meta = Bedwars.ItemMeta and Bedwars.ItemMeta[itemType]
+        if not meta then
+            return
+        end
+        local backup = soundBackup[itemType]
+        if backup then
+            for _, v in ipairs(backup) do
+                v[1][v[2]] = v[3]
+            end
+            soundBackup[itemType] = nil
+        end
+        local skinmeta = skin and getItemSkinMeta(skin)
+        if type(skinmeta) ~= "table" then
+            return
+        end
+        local saved = {}
+        for section, data in pairs(skinmeta) do
+            local target = meta[section]
+            if type(data) == "table" and type(target) == "table" then
+                for key, val in pairs(data) do
+                    if type(key) == "string" and key:lower():find("sound") then
+                        table.insert(saved, { target, key, target[key] })
+                        target[key] = val
+                    end
+                end
+            end
+        end
+        if #saved > 0 then
+            soundBackup[itemType] = saved
+        end
+    end
+
+    -- Skin catalog: skins[itemType][label] = skin id, grouped into families (wood/stone/iron
+    -- sword share one "sword" dropdown), each family in a category
+    local skins, families, groups, order, names, familyCategory = {}, {}, {}, {}, {}, {}
+    local TIERS = { leather = true, chainmail = true, wood = true, stone = true, gold = true, iron = true, diamond = true, emerald = true }
+    local CATEGORIES = { { "swords", "Swords" }, { "projectiles", "Projectiles" }, { "tools", "Tools" }, { "misc", "Misc" } }
+    local function prettyName(text)
+        return (tostring(text):gsub("_", " "):lower())
+    end
+    local catalogOk = pcall(function()
+        assert(Bedwars.Resolve(), "Bedwars not loaded")
+        local ItemSkinType = require(ReplicatedStorage.TS.games.bedwars["item-skin"]["item-skin-types"]).ItemSkinType
+        local function itemCategory(itemType)
+            local meta = Bedwars.ItemMeta[itemType]
+            if not meta then return "misc" end
+            if meta.sword then return "swords" end
+            if meta.projectileSource then return "projectiles" end
+            if meta.breakBlock then return "tools" end
+            return "misc"
+        end
+        for _, v in pairs(ItemSkinType) do
+            local meta = getItemSkinMeta(v)
+            local item = meta and meta.itemType and Bedwars.ItemMeta[meta.itemType]
+            if item and not item.block then
+                local label = "_" .. tostring(v) .. "_"
+                for part in meta.itemType:gmatch("[^_]+") do
+                    label = label:gsub("_" .. part .. "_", "_")
+                end
+                label = label:gsub("^_+", "")
+                label = label:gsub("_+$", "")
+                label = prettyName(label ~= "" and label or v)
+                skins[meta.itemType] = skins[meta.itemType] or {}
+                skins[meta.itemType][label] = v
+            end
+        end
+        for itemType in pairs(skins) do
+            local family = itemType:gsub("_%d+$", "")
+            local tier, base = family:match("^([^_]+)_(.+)$")
+            family = (tier and TIERS[tier]) and base or family
+            if not groups[family] then
+                groups[family] = {}
+                table.insert(order, family)
+                familyCategory[family] = itemCategory(itemType)
+            end
+            families[itemType] = family
+            table.insert(groups[family], itemType)
+        end
+        for family, list in pairs(groups) do
+            names[family] = prettyName(#list > 1 and family or list[1])
+        end
+        table.sort(order, function(a, b)
+            return names[a] < names[b]
+        end)
+    end)
+
+    local active = false
+    local cfgRef
+    local added = setmetatable({}, { __mode = "k" })
+    local sounds = {}
+    local lasthand
+
+    local function pickedSkin(itemType)
+        local family = active and families[itemType]
+        local label = family and cfgRef and cfgRef["Skin_" .. family]
+        if not label or label == "none" then
+            return nil
+        end
+        return skins[itemType] and skins[itemType][label] or nil
+    end
+
+    local function clearModel(accessory)
+        local record = added[accessory]
+        if not record then
+            return
+        end
+        local handle = accessory:FindFirstChild("Handle")
+        local items = ReplicatedStorage:FindFirstChild("Items")
+        local template = items and items:FindFirstChild(accessory.Name)
+        for _, v in ipairs(record.Parts) do
+            v:Destroy()
+        end
+        for _, v in ipairs(handle and handle:GetChildren() or {}) do
+            local transparency = v:GetAttribute("SkinHidden")
+            if transparency then
+                v.Transparency = transparency
+                v:SetAttribute("SkinHidden", nil)
+            end
+        end
+        added[accessory] = nil
+        if handle then
+            if template and template:FindFirstChild("Handle") and handle:IsA("MeshPart") and template.Handle:IsA("MeshPart") then
+                pcall(function() handle:ApplyMesh(template.Handle) end)
+            end
+            handle.Size = record.Size
+            local grip = handle:FindFirstChild("RightGripAttachment")
+            if grip and record.Grip then
+                grip.CFrame = record.Grip
+            end
+        end
+    end
+
+    local function applyModel(accessory)
+        local model = pickedSkin(accessory.Name)
+        local handle = accessory:FindFirstChild("Handle")
+        local items = ReplicatedStorage:FindFirstChild("Items")
+        local template = items and items:FindFirstChild(model or "")
+        if not handle or not template or not template:FindFirstChild("Handle") or added[accessory] then
+            return
+        end
+        local grip = handle:FindFirstChild("RightGripAttachment")
+        local templateGrip = template.Handle:FindFirstChild("RightGripAttachment")
+        local record = { Parts = {}, Size = handle.Size, Grip = grip and grip.CFrame or nil }
+        added[accessory] = record
+        for _, v in ipairs(handle:GetChildren()) do
+            if v:IsA("BasePart") and v:GetAttribute("SkinHidden") == nil then
+                v:SetAttribute("SkinHidden", v.Transparency)
+                v.Transparency = 1
+            end
+        end
+        if handle:IsA("MeshPart") and template.Handle:IsA("MeshPart") then
+            pcall(function() handle:ApplyMesh(template.Handle) end)
+        end
+        handle.Size = template.Handle.Size
+        if grip and templateGrip then
+            grip.CFrame = templateGrip.CFrame
+        end
+        for _, v in ipairs(template.Handle:GetChildren()) do
+            if v:IsA("BasePart") then
+                local part = v:Clone()
+                part.CanCollide = false
+                part.CanTouch = false
+                part.CanQuery = false
+                part.Massless = true
+                part.CFrame = handle.CFrame * (template.Handle.CFrame:Inverse() * v.CFrame)
+                part.Parent = handle
+                local weld = Instance.new("WeldConstraint")
+                weld.Part0 = handle
+                weld.Part1 = part
+                weld.Parent = part
+                table.insert(record.Parts, part)
+            end
+        end
+    end
+
+    local function applySounds()
+        for itemType in pairs(skins) do
+            local skin = pickedSkin(itemType) or false
+            if sounds[itemType] ~= skin then
+                sounds[itemType] = skin
+                applySkinSounds(itemType, skin or nil)
+            end
+        end
+    end
+
+    local function applySkins()
+        applySounds()
+        local observed = Bedwars.GetInventory and Bedwars.GetInventory()
+        local inventory = observed and observed.inventory
+        if type(inventory) ~= "table" then
+            return
+        end
+        local changed = false
+        for _, v in ipairs(inventory.items or {}) do
+            local skin = pickedSkin(v.itemType)
+            if v.itemSkin ~= skin then
+                v.itemSkin = skin
+                changed = true
+            end
+        end
+        if inventory.hand then
+            local skin = pickedSkin(inventory.hand.itemType)
+            if inventory.hand.itemSkin ~= skin then
+                inventory.hand.itemSkin = skin
+                changed = true
+            end
+        end
+        local hand = inventory.hand and inventory.hand.itemType
+        if not changed and hand == lasthand then
+            return
+        end
+        lasthand = hand
+        pcall(function()
+            local viewmodel = Bedwars.Knit and Bedwars.Knit.Controllers.InventoryViewmodelController
+            if viewmodel and Bedwars.Store then
+                viewmodel:handleStore(Bedwars.Store:getState())
+            end
+        end)
+        local char = LocalPlayer.Character
+        if not char then
+            return
+        end
+        for _, v in ipairs(char:GetChildren()) do
+            if v:IsA("Accessory") then
+                clearModel(v)
+                applyModel(v)
+            end
+        end
+    end
+
+    local skinChanger = Tabs.Render:CreateModule({
+        Name = "Skin Changer",
+        Description = "Pick a skin (and its sounds) for every item you have. Only you can see it.",
+        OnEnable = function(mod)
+            assert(catalogOk and next(skins) ~= nil, "couldn't read the skin list - re-inject inside a Bedwars match")
+            pcall(Bedwars.ResolveExtras)
+            cfgRef = mod.Config
+            active = true
+            lasthand = nil
+
+            local watching
+            local function watch(char)
+                if watching then
+                    watching:Disconnect()
+                end
+                watching = char.ChildAdded:Connect(function(v)
+                    if v:IsA("Accessory") and v:WaitForChild("Handle", 3) and active then
+                        applyModel(v)
+                    end
+                end)
+            end
+            if LocalPlayer.Character then
+                watch(LocalPlayer.Character)
+            end
+            mod.Maid:Give(LocalPlayer.CharacterAdded:Connect(function(char)
+                lasthand = nil
+                watch(char)
+            end))
+
+            -- The game rebuilds its inventory state whenever it changes, which drops the skins;
+            -- this re-applies them (cheap when nothing changed)
+            local acc = 1
+            mod.Maid:Give(RunService.Heartbeat:Connect(function(dt)
+                acc = acc + dt
+                if acc < 0.25 then
+                    return
+                end
+                acc = 0
+                pcall(applySkins)
+            end))
+
+            mod.Maid:Give(function()
+                if watching then
+                    watching:Disconnect()
+                    watching = nil
+                end
+                active = false
+                lasthand = nil
+                pcall(applySkins) -- puts every item, model and sound back
+            end)
+        end,
+    })
+
+    local function refresh()
+        if active then
+            lasthand = nil
+            pcall(applySkins)
+        end
+    end
+    if catalogOk and #order > 0 then
+        for _, category in ipairs(CATEGORIES) do
+            local key, label = category[1], category[2]
+            local showKey = "Show_" .. key
+            local any = false
+            for _, family in ipairs(order) do
+                if familyCategory[family] == key then
+                    any = true
+                    break
+                end
+            end
+            if any then
+                skinChanger:AddToggle({ Label = label, Key = showKey, Default = false, Tip = "Shows the skin picker for your " .. key .. "." })
+                for _, family in ipairs(order) do
+                    if familyCategory[family] == key then
+                        local list, seen = {}, {}
+                        for _, itemType in ipairs(groups[family]) do
+                            for skinLabel in pairs(skins[itemType]) do
+                                if not seen[skinLabel] then
+                                    seen[skinLabel] = true
+                                    table.insert(list, skinLabel)
+                                end
+                            end
+                        end
+                        table.sort(list)
+                        table.insert(list, 1, "none")
+                        skinChanger:AddOption({
+                            Label = names[family], Key = "Skin_" .. family, Options = list, Default = "none",
+                            ShowIf = function(c) return c[showKey] end,
+                            Callback = refresh,
+                        })
+                    end
+                end
+            end
+        end
+    else
+        skinChanger:AddLabel("Couldn't read the skin list. Re-inject Nova inside a Bedwars match.")
+    end
 end
 
 -- ====================== MODULE: FFLAG INJECTOR ======================
