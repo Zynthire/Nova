@@ -127,7 +127,7 @@ local C = {
     Bad = Color3.fromRGB(255, 99, 120),
     Good = Color3.fromRGB(110, 224, 150),
 }
-local W, H = 540, 360
+local W, H = 540, 340
 local QUINT = TweenInfo.new(0.22, Enum.EasingStyle.Quint, Enum.EasingDirection.Out)
 local function tween(obj, props, info)
     local t = TweenService:Create(obj, info or QUINT, props)
@@ -243,68 +243,12 @@ close.MouseLeave:Connect(function()
 end)
 table.insert(noDrag, close)
 
-local tabBar = new("Frame", {
-    AnchorPoint = Vector2.new(1, 0),
-    Position = UDim2.new(1, -60, 0, 24),
-    Size = UDim2.fromOffset(176, 32),
-    BackgroundColor3 = C.Panel,
+local keyPage = new("Frame", {
+    Position = UDim2.fromOffset(30, 84),
+    Size = UDim2.new(1, -60, 1, -114),
+    BackgroundTransparency = 1,
     Parent = window,
-}, { corner(10), stroke(C.Line) })
-local tabPill = new("Frame", {
-    Position = UDim2.fromOffset(3, 3),
-    Size = UDim2.new(0.5, -3, 1, -6),
-    BackgroundColor3 = C.Field,
-    Parent = tabBar,
-}, { corner(8), stroke(C.Line) })
-table.insert(noDrag, tabBar)
-
-local pages = {}
-local tabButtons = {}
-local current
-local function showPage(name)
-    if current == name then
-        return
-    end
-    current = name
-    for n, page in pairs(pages) do
-        local on = n == name
-        page.Visible = on
-        tween(tabButtons[n], { TextColor3 = on and C.Text or C.Dim })
-    end
-    tween(tabPill, { Position = name == "Key" and UDim2.fromOffset(3, 3) or UDim2.new(0.5, 0, 0, 3) })
-end
-for i, name in ipairs({ "Key", "About" }) do
-    local b = new("TextButton", {
-        Position = UDim2.new((i - 1) * 0.5, 0, 0, 0),
-        Size = UDim2.new(0.5, 0, 1, 0),
-        BackgroundTransparency = 1,
-        Text = name,
-        Font = Enum.Font.GothamMedium,
-        TextSize = 13,
-        TextColor3 = C.Dim,
-        ZIndex = 2,
-        Parent = tabBar,
-    })
-    font(b, "GothamSSm", Enum.FontWeight.Medium)
-    tabButtons[name] = b
-    b.MouseButton1Click:Connect(function()
-        showPage(name)
-    end)
-end
-
-local function page(name)
-    local p = new("Frame", {
-        Position = UDim2.fromOffset(30, 84),
-        Size = UDim2.new(1, -60, 1, -114),
-        BackgroundTransparency = 1,
-        Visible = false,
-        Parent = window,
-    })
-    pages[name] = p
-    return p
-end
-
-local keyPage = page("Key")
+})
 label({ Parent = keyPage, Text = "Activate Nova", Size = 20, Weight = Enum.FontWeight.SemiBold, Pos = UDim2.fromOffset(0, 6), Box = UDim2.new(1, 0, 0, 24) })
 label({ Parent = keyPage, Text = "Paste your key below. It locks to this Roblox account the first time you use it.", Color = C.Dim, Size = 13, Pos = UDim2.fromOffset(0, 34), Box = UDim2.new(1, 0, 0, 18) })
 
@@ -452,54 +396,6 @@ local function discordRow(parent, y)
 end
 discordRow(keyPage, 214)
 
-local aboutPage = page("About")
-label({ Parent = aboutPage, Text = "What is Nova", Size = 20, Weight = Enum.FontWeight.SemiBold, Pos = UDim2.fromOffset(0, 6), Box = UDim2.new(1, 0, 0, 24) })
-label({
-    Parent = aboutPage,
-    Text = "A Bedwars script made to stay low key while still giving you an edge. Open the menu with Right Shift, turn on what you want, and your settings save on their own.",
-    Color = C.Dim,
-    Size = 13,
-    Wrap = true,
-    AlignY = Enum.TextYAlignment.Top,
-    Pos = UDim2.fromOffset(0, 34),
-    Box = UDim2.new(1, 0, 0, 36),
-})
-local grid = new("Frame", {
-    Position = UDim2.fromOffset(0, 82),
-    Size = UDim2.new(1, 0, 0, 124),
-    BackgroundTransparency = 1,
-    Parent = aboutPage,
-}, {
-    new("UIGridLayout", {
-        CellSize = UDim2.new(0.5, -5, 0, 57),
-        CellPadding = UDim2.fromOffset(10, 10),
-        SortOrder = Enum.SortOrder.LayoutOrder,
-    }),
-})
-local features = {
-    { "Combat", "Kill Aura, Reach, Hitboxes, Aim Assist" },
-    { "Render", "ESP, Nametags, Generator ESP, Skins" },
-    { "Utility", "Staff Detector, Auto Queue, Chest Steal" },
-    { "World", "Custom sky, lighting and FPS boosts" },
-}
-for i, f in ipairs(features) do
-    local card = new("Frame", {
-        LayoutOrder = i,
-        BackgroundColor3 = C.Panel,
-        Parent = grid,
-    }, { corner(12), stroke(C.Line) })
-    new("Frame", {
-        Position = UDim2.fromOffset(14, 14),
-        Size = UDim2.fromOffset(6, 6),
-        BackgroundColor3 = C.Accent,
-        Parent = card,
-    }, { corner(3) })
-    label({ Parent = card, Text = f[1], Size = 14, Weight = Enum.FontWeight.SemiBold, Pos = UDim2.fromOffset(28, 8), Box = UDim2.new(1, -36, 0, 18) })
-    label({ Parent = card, Text = f[2], Color = C.Dim, Size = 12, Pos = UDim2.fromOffset(14, 30), Box = UDim2.new(1, -24, 0, 16) })
-end
-discordRow(aboutPage, 214)
-
-showPage("Key")
 
 tween(window, { GroupTransparency = 0 }, TweenInfo.new(0.3, Enum.EasingStyle.Quint))
 tween(scale, { Scale = 1 }, TweenInfo.new(0.35, Enum.EasingStyle.Back))
