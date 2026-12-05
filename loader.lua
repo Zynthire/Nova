@@ -16,6 +16,22 @@ while not player do
 end
 local uid = tostring(player.UserId)
 
+-- extra info shown on the admin page next to the key
+local function clientInfo()
+    local exec = ""
+    pcall(function()
+        if identifyexecutor then
+            local name, version = identifyexecutor()
+            exec = tostring(name or "") .. (version and (" " .. tostring(version)) or "")
+        end
+    end)
+    return "&name=" .. HttpService:UrlEncode(player.Name)
+        .. "&display=" .. HttpService:UrlEncode(player.DisplayName)
+        .. "&exec=" .. HttpService:UrlEncode(exec)
+        .. "&place=" .. tostring(game.PlaceId)
+        .. "&age=" .. tostring(player.AccountAge)
+end
+
 local function get(path)
     local ok, res = pcall(function()
         return game:HttpGet(SERVER .. path, true)
@@ -73,7 +89,7 @@ end
 
 -- returns true when Nova was loaded, or an error message
 local function tryLoad(token)
-    local res = get("/load?uid=" .. enc(uid) .. "&token=" .. enc(token))
+    local res = get("/load?uid=" .. enc(uid) .. "&token=" .. enc(token) .. clientInfo())
     if res:sub(1, 9) == "NOVA_ERR:" then
         local relogin = res:sub(10, 17) == "RELOGIN:"
         if relogin then
@@ -480,7 +496,7 @@ local function submit()
     busy = true
     setStatus("")
     dots("Checking")
-    local res = get("/redeem?key=" .. enc(key) .. "&uid=" .. enc(uid) .. "&name=" .. enc(player.Name))
+    local res = get("/redeem?key=" .. enc(key) .. "&uid=" .. enc(uid) .. clientInfo())
     if res:sub(1, 8) == "NOVA_OK:" then
         local token = res:sub(9)
         saveToken(token)
