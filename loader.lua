@@ -120,24 +120,24 @@ local UserInputService = game:GetService("UserInputService")
 local RunService = game:GetService("RunService")
 
 local C = {
-    Bg = Color3.fromRGB(14, 14, 16),
-    Card = Color3.fromRGB(22, 22, 25),
-    Line = Color3.fromRGB(40, 40, 46),
-    Text = Color3.fromRGB(236, 236, 240),
-    Dim = Color3.fromRGB(150, 150, 158),
-    Faint = Color3.fromRGB(96, 96, 104),
+    Bg = Color3.fromRGB(12, 12, 14),
+    Field = Color3.fromRGB(20, 20, 23),
+    Line = Color3.fromRGB(34, 34, 40),
+    Text = Color3.fromRGB(238, 238, 242),
+    Dim = Color3.fromRGB(140, 140, 150),
+    Faint = Color3.fromRGB(80, 80, 90),
     Accent = Color3.fromRGB(139, 108, 255),
-    AccentAlt = Color3.fromRGB(176, 120, 255),
-    Bad = Color3.fromRGB(255, 96, 118),
+    AccentAlt = Color3.fromRGB(181, 125, 255),
+    Bad = Color3.fromRGB(255, 99, 120),
     Good = Color3.fromRGB(110, 224, 150),
 }
-local EASE = TweenInfo.new(0.18, Enum.EasingStyle.Quint, Enum.EasingDirection.Out)
+local W, H = 320, 232
+local QUINT = TweenInfo.new(0.22, Enum.EasingStyle.Quint, Enum.EasingDirection.Out)
 local function tween(obj, props, info)
-    local t = TweenService:Create(obj, info or EASE, props)
+    local t = TweenService:Create(obj, info or QUINT, props)
     t:Play()
     return t
 end
-
 local function new(class, props, children)
     local inst = Instance.new(class)
     for k, v in pairs(props) do
@@ -157,13 +157,13 @@ end
 local function stroke(color, t)
     return new("UIStroke", { Color = color, Transparency = t or 0, ApplyStrokeMode = Enum.ApplyStrokeMode.Border })
 end
-local function setFont(label, weight)
+local function font(label, family, weight)
     pcall(function()
-        label.FontFace = Font.new("rbxasset://fonts/families/GothamSSm.json", weight or Enum.FontWeight.Regular)
+        label.FontFace = Font.new("rbxasset://fonts/families/" .. family .. ".json", weight)
     end)
 end
 
-local gui = new("ScreenGui", { Name = "NovaKey", ResetOnSpawn = false, IgnoreGuiInset = true, DisplayOrder = 999, ZIndexBehavior = Enum.ZIndexBehavior.Sibling })
+local gui = new("ScreenGui", { Name = "NovaKey", ResetOnSpawn = false, IgnoreGuiInset = true, DisplayOrder = 999 })
 pcall(function()
     gui.Parent = (gethui and gethui()) or game:GetService("CoreGui")
 end)
@@ -171,11 +171,10 @@ if not gui.Parent then
     gui.Parent = player:WaitForChild("PlayerGui")
 end
 
--- soft shadow under the card
 local shadow = new("ImageLabel", {
     AnchorPoint = Vector2.new(0.5, 0.5),
     Position = UDim2.fromScale(0.5, 0.5),
-    Size = UDim2.fromOffset(372 + 60, 236 + 60),
+    Size = UDim2.fromOffset(W + 70, H + 70),
     BackgroundTransparency = 1,
     Image = "rbxassetid://6014261993",
     ImageColor3 = Color3.new(0, 0, 0),
@@ -188,50 +187,76 @@ local shadow = new("ImageLabel", {
 local window = new("CanvasGroup", {
     AnchorPoint = Vector2.new(0.5, 0.5),
     Position = UDim2.fromScale(0.5, 0.5),
-    Size = UDim2.fromOffset(372, 236),
+    Size = UDim2.fromOffset(W, H),
     BackgroundColor3 = C.Bg,
     GroupTransparency = 1,
     Parent = gui,
-}, { corner(16), stroke(C.Line) })
-local scale = new("UIScale", { Scale = 0.94, Parent = window })
+}, { corner(18), stroke(C.Line) })
+local scale = new("UIScale", { Scale = 0.95, Parent = window })
 
--- faint accent glow along the top edge
-new("Frame", {
-    Size = UDim2.new(1, 0, 0, 90),
-    BackgroundColor3 = C.Accent,
+-- loading bar: a thin accent sweep along the top edge while checking
+local bar = new("Frame", {
+    Size = UDim2.new(0.35, 0, 0, 2),
+    Position = UDim2.new(-0.35, 0, 0, 0),
+    BackgroundColor3 = Color3.new(1, 1, 1),
     BorderSizePixel = 0,
+    Visible = false,
     Parent = window,
 }, {
     new("UIGradient", {
-        Rotation = 90,
+        Color = ColorSequence.new(C.Accent, C.AccentAlt),
         Transparency = NumberSequence.new({
-            NumberSequenceKeypoint.new(0, 0.86),
+            NumberSequenceKeypoint.new(0, 1),
+            NumberSequenceKeypoint.new(0.5, 0),
             NumberSequenceKeypoint.new(1, 1),
         }),
     }),
 })
 
--- header (also a drag handle for left click)
-local header = new("Frame", {
-    Size = UDim2.new(1, 0, 0, 58),
+-- drag area (top of the card) with a small grab pill
+local top = new("Frame", { Size = UDim2.new(1, 0, 0, 30), BackgroundTransparency = 1, Parent = window })
+new("Frame", {
+    AnchorPoint = Vector2.new(0.5, 0),
+    Position = UDim2.new(0.5, 0, 0, 10),
+    Size = UDim2.fromOffset(34, 4),
+    BackgroundColor3 = C.Line,
+    BorderSizePixel = 0,
+    Parent = top,
+}, { corner(2) })
+
+local close = new("TextButton", {
+    AnchorPoint = Vector2.new(1, 0),
+    Position = UDim2.new(1, -12, 0, 12),
+    Size = UDim2.fromOffset(24, 24),
     BackgroundTransparency = 1,
+    AutoButtonColor = false,
+    Text = "×",
+    TextSize = 18,
+    Font = Enum.Font.GothamMedium,
+    TextColor3 = C.Faint,
     Parent = window,
 })
+close.MouseEnter:Connect(function()
+    tween(close, { TextColor3 = C.Text })
+end)
+close.MouseLeave:Connect(function()
+    tween(close, { TextColor3 = C.Faint })
+end)
+
+-- wordmark
 local title = new("TextLabel", {
-    Position = UDim2.fromOffset(24, 20),
-    Size = UDim2.fromOffset(0, 24),
+    AnchorPoint = Vector2.new(0.5, 0),
+    Position = UDim2.new(0.5, 0, 0, 34),
+    Size = UDim2.fromOffset(0, 26),
     AutomaticSize = Enum.AutomaticSize.X,
     BackgroundTransparency = 1,
     Text = "NOVA",
-    Font = Enum.Font.GothamBold,
-    TextSize = 22,
+    Font = Enum.Font.GothamBlack,
+    TextSize = 24,
     TextColor3 = Color3.new(1, 1, 1),
-    TextXAlignment = Enum.TextXAlignment.Left,
-    Parent = header,
+    Parent = window,
 })
-pcall(function()
-    title.FontFace = Font.new("rbxasset://fonts/families/Montserrat.json", Enum.FontWeight.ExtraBold)
-end)
+font(title, "Montserrat", Enum.FontWeight.ExtraBold)
 local fade = ColorSequence.new({
     ColorSequenceKeypoint.new(0, Color3.new(1, 1, 1)),
     ColorSequenceKeypoint.new(0.35, Color3.new(1, 1, 1)),
@@ -246,99 +271,90 @@ new("Frame", {
     Parent = title,
 }, { corner(1), new("UIGradient", { Color = fade }) })
 
-local badge = new("TextLabel", {
-    AnchorPoint = Vector2.new(0, 0.5),
-    Position = UDim2.new(0, 0, 0, 33),
-    Size = UDim2.fromOffset(0, 20),
-    AutomaticSize = Enum.AutomaticSize.X,
-    BackgroundColor3 = C.Card,
-    Text = "  ACTIVATION  ",
-    Font = Enum.Font.GothamBold,
-    TextSize = 10,
-    TextColor3 = C.Dim,
-    Parent = header,
-}, { corner(10), stroke(C.Line) })
-title:GetPropertyChangedSignal("AbsoluteSize"):Connect(function()
-    badge.Position = UDim2.new(0, 24 + title.AbsoluteSize.X + 12, 0, 33)
-end)
-badge.Position = UDim2.new(0, 24 + title.AbsoluteSize.X + 12, 0, 33)
-
-local close = new("TextButton", {
-    AnchorPoint = Vector2.new(1, 0),
-    Position = UDim2.new(1, -14, 0, 14),
-    Size = UDim2.fromOffset(28, 28),
-    BackgroundColor3 = C.Card,
-    BackgroundTransparency = 1,
-    AutoButtonColor = false,
-    Text = "×",
-    Font = Enum.Font.GothamMedium,
-    TextSize = 20,
-    TextColor3 = C.Faint,
-    Parent = header,
-}, { corner(8) })
-close.MouseEnter:Connect(function()
-    tween(close, { BackgroundTransparency = 0, TextColor3 = C.Text })
-end)
-close.MouseLeave:Connect(function()
-    tween(close, { BackgroundTransparency = 1, TextColor3 = C.Faint })
-end)
-
 local subtitle = new("TextLabel", {
-    Position = UDim2.fromOffset(24, 66),
-    Size = UDim2.new(1, -48, 0, 16),
+    Position = UDim2.fromOffset(0, 72),
+    Size = UDim2.new(1, 0, 0, 16),
     BackgroundTransparency = 1,
-    Text = "Enter your key to activate Nova on this account.",
+    Text = "Enter your key to continue",
     Font = Enum.Font.Gotham,
     TextSize = 13,
     TextColor3 = C.Dim,
-    TextXAlignment = Enum.TextXAlignment.Left,
     Parent = window,
 })
-setFont(subtitle)
+font(subtitle, "GothamSSm", Enum.FontWeight.Regular)
 
--- key field
+-- key field (with paste button when the executor can read the clipboard)
 local field = new("Frame", {
-    Position = UDim2.fromOffset(24, 94),
-    Size = UDim2.new(1, -48, 0, 44),
-    BackgroundColor3 = C.Card,
+    Position = UDim2.fromOffset(20, 102),
+    Size = UDim2.new(1, -40, 0, 46),
+    BackgroundColor3 = C.Field,
     Parent = window,
-}, { corner(10) })
+}, { corner(12) })
 local fieldStroke = stroke(C.Line)
 fieldStroke.Parent = field
+local canPaste = type(getclipboard) == "function"
 local box = new("TextBox", {
     Position = UDim2.fromOffset(14, 0),
-    Size = UDim2.new(1, -28, 1, 0),
+    Size = UDim2.new(1, canPaste and -76 or -28, 1, 0),
     BackgroundTransparency = 1,
     Text = "",
     PlaceholderText = "NOVA-XXXX-XXXX-XXXX-XXXX",
     PlaceholderColor3 = C.Faint,
     TextColor3 = C.Text,
     Font = Enum.Font.Code,
-    TextSize = 15,
+    TextSize = 14,
     TextXAlignment = Enum.TextXAlignment.Left,
     ClearTextOnFocus = false,
+    ClipsDescendants = true,
     Parent = field,
 })
+font(box, "RobotoMono", Enum.FontWeight.Medium)
 box.Focused:Connect(function()
     tween(fieldStroke, { Color = C.Accent })
 end)
 box.FocusLost:Connect(function()
     tween(fieldStroke, { Color = C.Line })
 end)
+if canPaste then
+    local paste = new("TextButton", {
+        AnchorPoint = Vector2.new(1, 0.5),
+        Position = UDim2.new(1, -8, 0.5, 0),
+        Size = UDim2.fromOffset(54, 28),
+        BackgroundColor3 = C.Bg,
+        AutoButtonColor = false,
+        Text = "Paste",
+        Font = Enum.Font.GothamMedium,
+        TextSize = 12,
+        TextColor3 = C.Dim,
+        Parent = field,
+    }, { corner(8), stroke(C.Line) })
+    paste.MouseEnter:Connect(function()
+        tween(paste, { TextColor3 = C.Text })
+    end)
+    paste.MouseLeave:Connect(function()
+        tween(paste, { TextColor3 = C.Dim })
+    end)
+    paste.MouseButton1Click:Connect(function()
+        local ok, clip = pcall(getclipboard)
+        if ok and type(clip) == "string" then
+            box.Text = clip:gsub("%s", "")
+        end
+    end)
+end
 
+-- status line between the field and the button
 local status = new("TextLabel", {
-    Position = UDim2.fromOffset(24, 144),
-    Size = UDim2.new(1, -48, 0, 16),
+    Position = UDim2.fromOffset(0, 154),
+    Size = UDim2.new(1, 0, 0, 14),
     BackgroundTransparency = 1,
     Text = "",
     Font = Enum.Font.Gotham,
     TextSize = 12,
     TextColor3 = C.Bad,
     TextTransparency = 1,
-    TextXAlignment = Enum.TextXAlignment.Left,
     Parent = window,
 })
-setFont(status, Enum.FontWeight.Medium)
+font(status, "GothamSSm", Enum.FontWeight.Medium)
 local function setStatus(text, color)
     status.Text = text or ""
     status.TextColor3 = color or C.Bad
@@ -348,31 +364,28 @@ local function setStatus(text, color)
     end
 end
 
--- activate button
 local button = new("TextButton", {
-    Position = UDim2.fromOffset(24, 166),
-    Size = UDim2.new(1, -48, 0, 42),
+    Position = UDim2.fromOffset(20, 174),
+    Size = UDim2.new(1, -40, 0, 42),
     BackgroundColor3 = Color3.new(1, 1, 1),
     AutoButtonColor = false,
     Text = "",
     Parent = window,
-}, { corner(10) })
-local buttonGradient = new("UIGradient", {
-    Color = ColorSequence.new(C.Accent, C.AccentAlt),
-    Parent = button,
-})
+}, { corner(12) })
+local buttonGradient = new("UIGradient", { Color = ColorSequence.new(C.Accent, C.AccentAlt), Parent = button })
 local buttonScale = new("UIScale", { Parent = button })
 local buttonLabel = new("TextLabel", {
     Size = UDim2.fromScale(1, 1),
     BackgroundTransparency = 1,
-    Text = "Activate",
+    Text = "Continue",
     Font = Enum.Font.GothamBold,
     TextSize = 14,
     TextColor3 = Color3.new(1, 1, 1),
     Parent = button,
 })
+font(buttonLabel, "GothamSSm", Enum.FontWeight.SemiBold)
 button.MouseEnter:Connect(function()
-    tween(buttonGradient, { Offset = Vector2.new(0.15, 0) })
+    tween(buttonGradient, { Offset = Vector2.new(0.2, 0) })
 end)
 button.MouseLeave:Connect(function()
     tween(buttonGradient, { Offset = Vector2.new(0, 0) })
@@ -385,30 +398,13 @@ button.MouseButton1Up:Connect(function()
     tween(buttonScale, { Scale = 1 })
 end)
 
--- footer
-local footer = new("TextLabel", {
-    Position = UDim2.new(0, 24, 1, -22),
-    Size = UDim2.new(1, -48, 0, 14),
-    BackgroundTransparency = 1,
-    Text = "@" .. player.Name,
-    Font = Enum.Font.Gotham,
-    TextSize = 11,
-    TextColor3 = C.Faint,
-    TextXAlignment = Enum.TextXAlignment.Left,
-    Parent = window,
-})
-setFont(footer)
-local hint = footer:Clone()
-hint.Text = "Right click + drag to move"
-hint.TextXAlignment = Enum.TextXAlignment.Right
-hint.Parent = window
-
 -- open animation
-tween(window, { GroupTransparency = 0 }, TweenInfo.new(0.28, Enum.EasingStyle.Quint))
-tween(scale, { Scale = 1 }, TweenInfo.new(0.32, Enum.EasingStyle.Back))
-tween(shadow, { ImageTransparency = 0.55 }, TweenInfo.new(0.32, Enum.EasingStyle.Quint))
+tween(window, { GroupTransparency = 0 }, TweenInfo.new(0.3, Enum.EasingStyle.Quint))
+tween(scale, { Scale = 1 }, TweenInfo.new(0.35, Enum.EasingStyle.Back))
+tween(shadow, { ImageTransparency = 0.5 }, TweenInfo.new(0.35, Enum.EasingStyle.Quint))
 
--- dragging: hold right click anywhere on the window, or left click on the top bar
+-- dragging: hold right click anywhere on the card, or left click on the top strip
+local connections = {}
 local dragging, dragStart, startPos
 local target = window.Position
 local function beginDrag(input)
@@ -421,16 +417,15 @@ window.InputBegan:Connect(function(input)
         beginDrag(input)
     end
 end)
-header.InputBegan:Connect(function(input)
+top.InputBegan:Connect(function(input)
     if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
         beginDrag(input)
     end
 end)
-local connections = {}
 connections[#connections + 1] = UserInputService.InputChanged:Connect(function(input)
     if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
-        local delta = input.Position - dragStart
-        target = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X, startPos.Y.Scale, startPos.Y.Offset + delta.Y)
+        local d = input.Position - dragStart
+        target = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
     end
 end)
 connections[#connections + 1] = UserInputService.InputEnded:Connect(function(input)
@@ -438,13 +433,18 @@ connections[#connections + 1] = UserInputService.InputEnded:Connect(function(inp
         dragging = nil
     end
 end)
+
+local busy, closing = false, false
+local sweep = 0
 connections[#connections + 1] = RunService.RenderStepped:Connect(function(dt)
-    local a = 1 - math.exp(-dt * 22) -- smooth follow
-    window.Position = window.Position:Lerp(target, a)
+    window.Position = window.Position:Lerp(target, 1 - math.exp(-dt * 22))
     shadow.Position = window.Position
+    if busy then
+        sweep = (sweep + dt * 0.9) % 1
+        bar.Position = UDim2.new(-0.35 + sweep * 1.35, 0, 0, 0)
+    end
 end)
 
-local closing = false
 local function closeUi()
     if closing then
         return
@@ -464,23 +464,19 @@ close.MouseButton1Click:Connect(closeUi)
 
 local function shake()
     local base = target
-    for _, x in ipairs({ -8, 7, -5, 4, -2, 0 }) do
+    for _, x in ipairs({ -7, 6, -4, 3, -1, 0 }) do
         target = base + UDim2.fromOffset(x, 0)
         task.wait(0.035)
     end
     target = base
 end
 
-local busy = false
-local function dots(text)
-    local i = 0
-    task.spawn(function()
-        while busy do
-            i = i % 3 + 1
-            buttonLabel.Text = text .. string.rep(".", i)
-            task.wait(0.3)
-        end
-    end)
+local function setBusy(on, label)
+    busy = on
+    bar.Visible = on
+    sweep = 0
+    buttonLabel.Text = label
+    tween(buttonLabel, { TextTransparency = on and 0.35 or 0 })
 end
 
 local function submit()
@@ -493,18 +489,16 @@ local function submit()
         task.spawn(shake)
         return
     end
-    busy = true
     setStatus("")
-    dots("Checking")
+    setBusy(true, "Checking")
     local res = get("/redeem?key=" .. enc(key) .. "&uid=" .. enc(uid) .. clientInfo())
     if res:sub(1, 8) == "NOVA_OK:" then
         local token = res:sub(9)
         saveToken(token)
-        busy = false
-        buttonLabel.Text = "Activated"
-        buttonGradient.Color = ColorSequence.new(C.Good, C.Good) -- ColorSequence can't be tweened
-        setStatus("Key accepted - loading Nova", C.Good)
-        task.wait(0.5)
+        setBusy(false, "Welcome")
+        buttonGradient.Color = ColorSequence.new(C.Good, C.Good)
+        setStatus("Key accepted", C.Good)
+        task.wait(0.55)
         closeUi()
         local ok, err = tryLoad(token)
         if ok ~= true then
@@ -512,9 +506,7 @@ local function submit()
         end
         return
     end
-    busy = false
-    task.wait()
-    buttonLabel.Text = "Activate"
+    setBusy(false, "Continue")
     setStatus(res:sub(1, 9) == "NOVA_ERR:" and res:sub(10) or "Something went wrong, try again")
     task.spawn(shake)
 end
